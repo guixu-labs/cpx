@@ -24,11 +24,9 @@
   "files": [
     "src",
     "bin",
-    "scripts/postinstall.mjs",
     "CHANGELOG.md"
   ],
   "scripts": {
-    "postinstall": "node scripts/postinstall.mjs",
     "proxy": "tsx src/server.ts",
     "cpx-cli": "tsx src/cli/cpx-cli.ts",
     "test": "bash scripts/run-tests.sh && bash scripts/run-tests.sh e2e",

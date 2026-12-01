@@ -63,7 +63,24 @@ function smoke(name) {
     if (!output.includes(`cpx v${pkg.version}`)) {
       throw new Error(`cpx --version output ${JSON.stringify(output)} must contain cpx v${pkg.version}`)
     }
-    console.log(`[release-smoke] ${name}@${pkg.version}: cpx OK`)
+    // 包内没有安装脚本（npm 12 起默认不运行）：补全靠首次运行装配。用真实命令
+    // （list，空目录退出 0）触发一次，核对 bash 补全已落盘，且第二次运行不再重复装配。
+    const completionFile = path.join(home, '.local', 'share', 'bash-completion', 'completions', 'cpx')
+    if (fs.existsSync(completionFile)) {
+      throw new Error(`completion file exists before the first run: ${completionFile}`)
+    }
+    const first = run(executable, ['list'], { cwd: temp, env, timeout: 60_000 })
+    if (!fs.existsSync(completionFile)) {
+      throw new Error(`first run did not wire tab completion (missing ${completionFile})\n${first.stderr}`)
+    }
+    if (!fs.readFileSync(completionFile, 'utf8').includes('completion')) {
+      throw new Error(`completion file does not look like a bash completion script: ${completionFile}`)
+    }
+    const second = run(executable, ['list'], { cwd: temp, env, timeout: 60_000 })
+    if (/已安装 →/.test(`${second.stdout}${second.stderr}`)) {
+      throw new Error(`second run wired tab completion again (must be once per user)\n${second.stderr}`)
+    }
+    console.log(`[release-smoke] ${name}@${pkg.version}: cpx OK (tab completion wired on first run)`)
   } finally {
     fs.rmSync(temp, { recursive: true, force: true })
   }

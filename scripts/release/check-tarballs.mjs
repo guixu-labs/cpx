@@ -25,7 +25,6 @@ const packages = [
       'package/src/cli/cpx-cli.ts',
       'package/src/server.ts',
       'package/src/version.ts',
-      'package/scripts/postinstall.mjs',
       'package/LICENSE',
       'package/CHANGELOG.md',
     ],
@@ -38,7 +37,6 @@ const packages = [
       'package/src/cli/cpx-cli.ts',
       'package/src/server.ts',
       'package/src/version.ts',
-      'package/scripts/postinstall.mjs',
       'package/LICENSE',
       'package/CHANGELOG.md',
     ],
@@ -115,8 +113,12 @@ for (const spec of packages) {
   if (manifest.version !== expectedVersion) errors.push(`${spec.name}: version ${manifest.version} != ${expectedVersion}`)
   if (manifest.private !== undefined) errors.push(`${spec.name}: private must be absent`)
   if (manifest.engines?.node !== sourcePkg.engines?.node) errors.push(`${spec.name}: engines.node mismatch`)
-  if (manifest.scripts?.postinstall !== 'node scripts/postinstall.mjs') {
-    errors.push(`${spec.name}: postinstall script mismatch`)
+  // 包内不带任何安装钩子：npm 12 起默认不运行安装脚本，postinstall 只会换来一条
+  // 被拦的警告；补全装配改在首次运行 cpx 时做（ensureCompletionInstalled）。
+  for (const lifecycle of ['preinstall', 'install', 'postinstall']) {
+    if (manifest.scripts?.[lifecycle] !== undefined) {
+      errors.push(`${spec.name}: must not ship an install script (${lifecycle}); completion is wired on first run`)
+    }
   }
   const actualBins = manifest.bin && typeof manifest.bin === 'object' && !Array.isArray(manifest.bin)
     ? manifest.bin
