@@ -74,8 +74,6 @@ export function completeCandidates(words: string[]): string[] {
   return [];
 }
 
-export interface CompletionResult { code: number; message?: string }
-
 /**
  * 补全函数体：静态上下文（首词/profile/on-off/flag 表）在生成时从上方常量
  * 灌入 bash，纯内建执行零进程（TAB ~0ms，node 冷启 130ms 只付给真正需要
@@ -266,7 +264,7 @@ export function runCompletion(argv: string[], out: Say = console.log, err: Say =
   return { code: 0 };
 }
 
-/** 补全引擎独立入口：bundle 态（dist/cpx-complete.mjs）与 cpx 分发共用。 */
+/** 补全引擎入口：`cpx __complete` 与 `cpx completion` 共用。 */
 export function runCompleteMain(argv: string[]): number {
   if (argv[0] === '__complete') {
     for (const c of completeCandidates(argv.slice(1))) console.log(c);
