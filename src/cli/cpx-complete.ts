@@ -12,6 +12,8 @@
 // 无动态补全场景）。agent 命令之后不补全——那是 agent 自己的参数域
 // （opencode 有自己的补全），cpx 越界补反而干扰；agent 域 TAB 静默
 // （用户裁决：文件名兜底是噪音）。
+// 装配时机：首次运行 cpx 时一次性落盘（ensureCompletionInstalled），不靠
+// npm postinstall——npm 12 起默认不运行安装脚本。
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -141,42 +143,125 @@ autoload -U +X bashcompinit && bashcompinit
 
 export interface CompletionResult { code: number; message?: string }
 
-/** `cpx completion [bash|zsh] [--install]`：打印/安装补全脚本。 */
-export function runCompletion(argv: string[], out = console.log, err = console.error): CompletionResult {
-  const shell = argv[0] ?? 'bash';
-  const install = argv.includes('--install');
-  const bin = 'cpx';
+type Say = (message: string) => void;
+
+/** 把一种 shell 的补全脚本落盘（幂等）。失败抛出，由调用方决定是否吞掉。 */
+function installFor(shell: 'bash' | 'zsh', out: Say): void {
   let script: string;
   let target: string;
-  if (shell === 'bash') { script = bashScript(bin); target = path.join(os.homedir(), '.local', 'share', 'bash-completion', 'completions', 'cpx'); }
-  else if (shell === 'zsh') { script = zshScript(bin); target = path.join(os.homedir(), '.zfunc', '_cpx'); }
-  else {
+  if (shell === 'bash') { script = bashScript('cpx'); target = bashCompletionTarget(); }
+  else { script = zshScript('cpx'); target = zshCompletionTarget(); }
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, script);
+  out(`已安装 → ${target}`);
+  if (shell === 'bash') {
+    out('新开终端生效（bash-completion 自动加载该目录）');
+    return;
+  }
+  // fpath 幂等入 rc：已含 ~/.zfunc 跳过；compinit 缺失才补（发行版 zshrc 常已带）
+  const zshrc = path.join(os.homedir(), '.zshrc');
+  try {
+    const cur = fs.existsSync(zshrc) ? fs.readFileSync(zshrc, 'utf8') : '';
+    if (!cur.includes('.zfunc')) {
+      fs.appendFileSync(zshrc, '\n# cpx completion\nfpath=(~/.zfunc $fpath)\n');
+    }
+    if (!cur.includes('compinit')) {
+      fs.appendFileSync(zshrc, 'autoload -Uz compinit && compinit\n');
+    }
+  } catch { /* rc 不可写仅提示 */ }
+  out('~/.zshrc 已确保 fpath 含 ~/.zfunc（幂等），新开终端生效');
+}
+
+function bashCompletionTarget(): string {
+  return path.join(os.homedir(), '.local', 'share', 'bash-completion', 'completions', 'cpx');
+}
+
+function zshCompletionTarget(): string {
+  return path.join(os.homedir(), '.zfunc', '_cpx');
+}
+
+/** zsh 用户判定：登录 shell 是 zsh，或者家目录里有 .zshrc。 */
+function isZshUser(): boolean {
+  return /zsh$/.test(process.env.SHELL ?? '') || fs.existsSync(path.join(os.homedir(), '.zshrc'));
+}
+
+/** 首启装配记录：落在 cpx 自己的状态目录（与捕获目录同处）。 */
+function completionStamp(): string {
+  return path.join(captureDir(), 'completion-installed');
+}
+
+function markCompletionInstalled(): void {
+  try {
+    fs.mkdirSync(captureDir(), { recursive: true });
+    fs.writeFileSync(completionStamp(), `${new Date().toISOString()}\n`);
+  } catch { /* 记录写不进去：下次启动再装配一遍，幂等无害 */ }
+}
+
+/**
+ * 首次运行时一次性装配 Tab 补全。
+ *
+ * 为什么放在运行时而不是安装时：npm 12 起默认不运行安装脚本（postinstall 会被
+ * 拦掉，只留一条警告），npm 包里也不再带安装钩子；git 装法（install.sh）与
+ * npm 装法统一在用户第一次真正用到 cpx 时装配，两种装法走同一条代码。
+ *
+ * 规则：
+ * - 只做一次：装配后写记录，之后启动不再碰盘。装配失败也记（不在每次启动时
+ *   反复尝试），手动修复入口是 `cpx completion --install`。
+ * - bash 写用户级自动加载目录；zsh 只在用户确实用 zsh 时写（登录 shell 是
+ *   zsh 或家目录有 .zshrc），与原先 postinstall 的规则一致。
+ * - `CPX_COMPLETION=off` 整体关闭，也不留记录。
+ * - 任何失败都不影响命令本身。提示走 stderr，stdout 留给命令输出。
+ */
+export function ensureCompletionInstalled(): void {
+  if (process.env.CPX_COMPLETION === 'off') return;
+  if (fs.existsSync(completionStamp())) return;
+  const out: Say = (message) => console.error(`cpx: ${message}`);
+  try {
+    installFor('bash', out);
+    if (isZshUser()) installFor('zsh', out);
+  } catch { /* 补全失败不阻断命令 */ }
+  markCompletionInstalled();
+}
+
+/**
+ * `cpx completion [bash|zsh] [--install]`：打印/安装补全脚本。
+ * 不带 shell 名加 `--install` = 按用户环境装配（bash 必装，zsh 用户再装 zsh），
+ * 即首启装配与 install.sh 用的同一套规则。
+ */
+export function runCompletion(argv: string[], out: Say = console.log, err: Say = console.error): CompletionResult {
+  const install = argv.includes('--install');
+  // shell 名是 --install 之外的那个位置参数；不带 shell 加 --install = auto
+  const named = argv.find((a) => a !== '--install');
+  const shell = named ?? (install ? 'auto' : 'bash');
+  if (install) {
+    if (shell === 'auto') {
+      try {
+        installFor('bash', out);
+        if (isZshUser()) installFor('zsh', out);
+      } catch (e) {
+        err(`补全安装失败: ${e instanceof Error ? e.message : String(e)}`);
+        return { code: 1 };
+      }
+    } else if (shell === 'bash' || shell === 'zsh') {
+      try {
+        installFor(shell, out);
+      } catch (e) {
+        err(`补全安装失败: ${e instanceof Error ? e.message : String(e)}`);
+        return { code: 1 };
+      }
+    } else {
+      err(`不支持的 shell: "${shell}"（当前支持 bash / zsh）`);
+      return { code: 2 };
+    }
+    // 手动装配也算装配过：首启不再重复一遍
+    markCompletionInstalled();
+    return { code: 0 };
+  }
+  if (shell !== 'bash' && shell !== 'zsh') {
     err(`不支持的 shell: "${shell}"（当前支持 bash / zsh）`);
     return { code: 2 };
   }
-  if (install) {
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.writeFileSync(target, script);
-    out(`已安装 → ${target}`);
-    if (shell === 'bash') {
-      out('新开终端生效（bash-completion 自动加载该目录）');
-    } else {
-      // fpath 幂等入 rc：已含 ~/.zfunc 跳过；compinit 缺失才补（发行版 zshrc 常已带）
-      const zshrc = path.join(os.homedir(), '.zshrc');
-      try {
-        const cur = fs.existsSync(zshrc) ? fs.readFileSync(zshrc, 'utf8') : '';
-        if (!cur.includes('.zfunc')) {
-          fs.appendFileSync(zshrc, '\n# cpx completion\nfpath=(~/.zfunc $fpath)\n');
-        }
-        if (!cur.includes('compinit')) {
-          fs.appendFileSync(zshrc, 'autoload -Uz compinit && compinit\n');
-        }
-      } catch { /* rc 不可写仅提示 */ }
-      out('~/.zshrc 已确保 fpath 含 ~/.zfunc（幂等），新开终端生效');
-    }
-    return { code: 0 };
-  }
-  out(script.trimEnd());
+  out((shell === 'bash' ? bashScript('cpx') : zshScript('cpx')).trimEnd());
   err(`\n启用：eval "$(cpx completion ${shell})"（写入 shell rc 持久化）或 cpx completion ${shell} --install`);
   return { code: 0 };
 }

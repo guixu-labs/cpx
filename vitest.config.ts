@@ -20,6 +20,10 @@ export default {
     silent: 'passed-only',
     include: ['tests/ut/**/*.test.ts', 'tests/e2e/**/*.test.ts'],
     testTimeout: 60_000,
+    // 测试进程一律关闭首启补全装配（子进程继承）：不少 IT 用真实 HOME 起真 CLI
+    // （list / agent 冒烟），不关会往开发机的 ~/.local/share/bash-completion 与
+    // ~/.context-insight/proxy 写东西。装配逻辑自己的用例在隔离 HOME 下显式设 on。
+    env: { CPX_COMPLETION: 'off' },
     // COVERAGE=1（run-tests.sh → --coverage）：v8 provider 统计 src/ 全量；
     // 终端只打 text-summary 摘要，逐文件明细看 lcov/html；
     // provider 包 @vitest/coverage-v8 与 vitest 均为本包 devDependency

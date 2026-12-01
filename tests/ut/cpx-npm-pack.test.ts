@@ -58,12 +58,16 @@ describe('npm publish readiness (context-cpx)', () => {
       'src/cli/cpx-cli.ts',
       'src/server.ts',
       'src/version.ts',
-      'scripts/postinstall.mjs',
       'LICENSE',
       'CHANGELOG.md',
     ]) {
       expect(files, `缺少发布必需文件: ${must}`).toContain(must);
     }
+  });
+
+  it('包内不带安装脚本：npm 12 起默认不运行安装脚本，补全装配改在首次运行 cpx 时做', () => {
+    expect(Object.keys(pkgJson.scripts).filter((s) => ['preinstall', 'install', 'postinstall'].includes(s))).toEqual([]);
+    expect(packDryRun().map((f) => f.path)).not.toContain('scripts/postinstall.mjs');
   });
 
   it('裁剪生效：tests / 仓内 wrapper / install.sh / lockfile 不进包', () => {

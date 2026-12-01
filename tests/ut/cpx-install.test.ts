@@ -24,19 +24,31 @@ const INSTALL_SH = path.join(PROXY_DIR, 'install.sh');
 const REPO_WRAPPER = path.join(PROXY_DIR, 'cpx-cli');
 
 let bindir: string;
+// install.sh 会往 HOME 写东西（.bashrc 的 PATH、Tab 补全文件、cpx 状态目录里的
+// 装配记录）——整份用例用临时 HOME，开发机的真实 HOME 一个字节都不碰。
+let home: string;
 
 beforeAll(() => {
   bindir = fs.mkdtempSync(path.join(os.tmpdir(), 'cpx-install-test-'));
+  home = fs.mkdtempSync(path.join(os.tmpdir(), 'cpx-install-home-'));
 });
 
 afterAll(() => {
   try { fs.rmSync(bindir, { recursive: true, force: true }); } catch { /* best-effort */ }
+  try { fs.rmSync(home, { recursive: true, force: true }); } catch { /* best-effort */ }
 });
 
 function runInstall(extra: string[] = []) {
   return spawnSync('bash', [INSTALL_SH, ...extra], {
     encoding: 'utf8',
-    env: { ...process.env, CPX_BINDIR: bindir },
+    env: {
+      ...process.env,
+      CPX_BINDIR: bindir,
+      HOME: home,
+      SHELL: '/bin/bash',
+      CPX_COMPLETION: 'on',
+      CONTEXT_PROXY_DIR: path.join(home, 'proxy'),
+    },
   });
 }
 
@@ -60,6 +72,18 @@ describe('proxy/install.sh standalone installer', () => {
     const r = runInstall();
     expect(r.status).toBe(0);
     expect(fs.lstatSync(path.join(bindir, 'cpx')).isSymbolicLink()).toBe(true);
+  });
+
+  it('装配 Tab 补全：与 npm 装法同一条命令，写临时 HOME 的用户级补全目录并留装配记录', () => {
+    const r = runInstall();
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain('已安装 →');
+    const installed = path.join(home, '.local', 'share', 'bash-completion', 'completions', 'cpx');
+    expect(fs.existsSync(installed), r.stderr).toBe(true);
+    expect(fs.readFileSync(installed, 'utf8')).toContain('complete -F _cpx cpx');
+    expect(fs.existsSync(path.join(home, 'proxy', 'completion-installed'))).toBe(true);
+    // 登录 shell 是 bash：不装 zsh
+    expect(fs.existsSync(path.join(home, '.zfunc'))).toBe(false);
   });
 
   it('replaces a stale regular-file wrapper left by the old start.sh generation', () => {

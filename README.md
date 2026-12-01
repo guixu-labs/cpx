@@ -21,7 +21,7 @@ agent 子进程 ──HTTP──▶ cpx（per-session proxy）──透传──
 - **三协议支持**：Anthropic Messages、OpenAI Chat Completions、OpenAI Responses API，各自独立的 emitter 与 SSE 重组器
 - **子代理捕获**：claude / opencode 双路由，产物对齐 insight 原生 `subagents/` 布局
 - **多 provider 透明路由**：自动发现 opencode 各 provider 的真实 upstream（二进制扫描 + 配置），按 `/<providerId>/` 前缀精确转发
-- **Tab 补全安装即用**：npm 安装与 install.sh 自动装配 bash/zsh 补全（静态上下文零进程 ~3ms），无需任何手动启用
+- **Tab 补全首次运行即装配**：第一次运行 cpx 时自动装配 bash/zsh 补全（静态上下文零进程 ~3ms），不依赖安装脚本（npm 12 起默认不运行安装脚本），无需任何手动启用
 - **密钥永不落盘**：所有落盘数据经过 `redactor` 统一入口清洗（结构层键名 + 字符串层厂家键形），已真机双链路验证 0 泄漏
 - **7z at rest**：进行中明文追加（`tail -F` 可看），退出自动压缩为 `.jsonl.7z`（LZMA2，比率高 gzip 30-50%；确定性产出保重传幂等），resume 自动解压续捕；存量 `.jsonl.gz` 永续可读；**注入压缩**（dedup，默认关）：重注入的相同清单压成标记，只压捕获不改转发
 
@@ -37,7 +37,9 @@ cpx claude -p "用一句话介绍自己"    # 冒烟验证；国内网络可加 
 npm install -g cannbot-proxy      # 同一工具的 CANNBot 品牌变体（命令仍为 cpx，捕获目录 ~/.cannbot-insight/proxy，与 context-cpx 同 bin 名不可同机共装）
 ```
 
-安装即自动装配 Tab 补全（bash 写入 `~/.local/share/bash-completion/completions/`；zsh 用户装配 `~/.zfunc/`），新开终端 `cpx <TAB>` 即可用。
+Tab 补全在第一次运行 cpx 时自动装配一次（bash 写入 `~/.local/share/bash-completion/completions/`；zsh 用户装配 `~/.zfunc/`），新开终端 `cpx <TAB>` 即可用。不想要就设 `CPX_COMPLETION=off`。
+
+> npm 12 及以上可能在安装时打印 `install scripts blocked` 警告（来自依赖包）。cpx 本身不带任何安装脚本，Tab 补全在首次运行时装配，这条警告直接忽略即可，不需要按提示加 `--allow-scripts` 重装。
 
 **方式二：源码安装**
 
@@ -51,7 +53,7 @@ git clone <本仓地址> && cd cpx
 1. 安装依赖（`tsx` / `fzstd` / `undici` 到本仓 `node_modules`，独立于任何其他项目）
 2. 把 `cpx` 以 **symlink** 落到 PATH（`/usr/local/bin` → `~/.local/bin` → `~/bin` 择优；`CPX_BINDIR` 可覆盖）
 3. 必要时把 bin 目录写进 `~/.bashrc`（新开终端或 `source ~/.bashrc` 生效）
-4. 装配 Tab 补全（与 npm 安装共用同一 postinstall 逻辑，bash/zsh 自动检测）
+4. 装配 Tab 补全（与 npm 装法走同一条命令 `cpx completion --install`，按用户环境装 bash，zsh 用户再装 zsh）
 
 不想全局装也可以直接用 `./cpx-cli <agent-cmd>`。
 
@@ -126,7 +128,7 @@ cpx status --kill              # 清理无 sid 的孤儿 proxy 进程
 
 **Tab 补全**
 
-安装即自动装配；手动修复用 `cpx completion bash|zsh --install`。生效范围：子命令与常见 agent 命令、保留参数、`--agent` 补 profile、`config dedup` 补 on/off；agent 命令之后的参数属于 agent 自己的域，cpx 不越界补全（TAB 静默）。
+第一次运行 cpx 时自动装配一次；手动修复用 `cpx completion --install`（按用户环境）或 `cpx completion bash|zsh --install`（指定 shell）。设 `CPX_COMPLETION=off` 可关闭自动装配。生效范围：子命令与常见 agent 命令、保留参数、`--agent` 补 profile、`config dedup` 补 on/off；agent 命令之后的参数属于 agent 自己的域，cpx 不越界补全（TAB 静默）。
 
 **确认捕获没有破坏 agent**
 
@@ -141,7 +143,7 @@ cpx 对 agent 完全透明：转发请求与上游响应逐字节透传、密钥
 | `cpx list` | 捕获会话清单：sid / 大小 / 框架 / 子代理数 / 压缩状态 |
 | `cpx status [--kill [--all]]` | insight/proxy 进程状态 + 最近捕获 + 压缩率；`--kill` 清理孤儿 proxy，`--all` 连活跃会话一起清 |
 | `cpx config [dedup on\|off]` | 查看/配置注入压缩（默认 off，热生效，只压缩捕获记录不改转发） |
-| `cpx completion [bash\|zsh] [--install]` | 打印/安装 Tab 补全脚本（安装时已自动装配，此处为手动修复入口） |
+| `cpx completion [bash\|zsh] [--install]` | 打印/安装 Tab 补全脚本（首次运行已自动装配，此处为手动修复入口；不带 shell 名的 `--install` 按用户环境装配） |
 | `cpx --version \| -v` | 版本号 + 生效代码路径（多仓共存时确认当前副本）；版本源在 `src/version.ts` |
 
 `cpx` 的退出码表示被包装 agent 的退出结果：普通退出码原样透传，信号终止映射为 shell 惯例 `128 + signal number`。捕获压缩或导入成功不会覆盖 agent 的非零退出码；在 `set -e` 脚本中调用时，应显式处理该状态（例如 `if cpx ...; then ...; else status=$?; fi`）。
@@ -192,7 +194,6 @@ API key / 凭据永不落盘。headers 本就不落盘；清洗的是**内容级
 ├── bin/cpx.mjs              # npm bin 启动器（node --import tsx 起 TS 源码）
 ├── install.sh               # 独立安装器
 ├── scripts/
-│   ├── postinstall.mjs      # 安装钩子：Tab 补全自动装配
 │   └── pack-cannbot.mjs     # cannbot 品牌变体打包（staging 变换 + npm pack）
 ├── src/
 │   ├── server.ts            # 捕获代理 server（路由 / 透传 / tee / dispatchEmit 统一入口）

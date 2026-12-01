@@ -21,7 +21,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const PKG_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const args = process.argv.slice(2)
 
-// 从 bin 自身位置做标准模块解析定位 tsx loader（与 postinstall 解析 esbuild 同款）：
+// 从 bin 自身位置做标准模块解析定位 tsx loader：
 // npm i -g 时 tsx 嵌套在包内、装进用户项目/npx 时被提升到顶层 node_modules，
 // 两种布局 require.resolve 都能命中；tsx 的 `.` export 即 ./dist/loader.mjs。
 const tsxLoader = pathToFileURL(createRequire(import.meta.url).resolve('tsx')).href

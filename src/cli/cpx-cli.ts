@@ -25,7 +25,7 @@ import { resolveTsxLoader } from './tsx-launcher';
 import { parseArgs, type AgentProfile } from './cpx-args';
 import { claudeConfigDir } from './agent-upstream';
 import { resolveProxyUpstreams, primaryUpstream, type ProxyUpstreams, type ClaudeAuthConfig } from './agent-upstream';
-import { runCompleteMain } from './cpx-complete';
+import { ensureCompletionInstalled, runCompleteMain } from './cpx-complete';
 import { dropSessionScratch, sweepLeakedPlaceholders } from './cpx-scratch';
 import { findProxyProcs, dedupePairs, isOrphanedProc, type ProxyProc } from './proxy-procs';
 import { resolveInsightBase } from './insight-discovery';
@@ -85,7 +85,7 @@ const USAGE = `cpx ${VERSION_DISPLAY} — agent↔模型明文捕获代理编排
   cpx list                              列出全部捕获会话文件（按时间降序，只读）
   cpx status [--kill [--all]]            查看状态；--kill 清理孤儿 proxy（父进程已死的泄漏实例），--all 连活跃会话一起清
   cpx config [dedup on|off]              查看/配置注入压缩（默认 off，热生效，只压缩捕获记录不改转发）
-  cpx completion [bash|zsh] [--install]  打印/安装 Tab 补全脚本（agent 命令之后不越界）
+  cpx completion [bash|zsh] [--install]  打印/安装 Tab 补全脚本（首次运行已自动装配，此处为手动修复入口；agent 命令之后不越界）
   cpx --version | -v                     版本号 + 生效代码路径（多仓共存时确认当前副本）
   cpx --help | -h                        本帮助
 
@@ -754,6 +754,10 @@ async function main(): Promise<void> {
   const sub = process.argv[2];
   if (sub === '-h' || sub === '--help' || sub === 'help') { console.log(USAGE); process.exit(0); }
   if (sub === '--version' || sub === '-v') { console.log(`cpx ${VERSION_DISPLAY} (${PROXY_PKG})`); process.exit(0); }
+  // 首次运行一次性装配 Tab 补全（npm 12 起安装脚本不再运行，装配改在这里）。
+  // 只排除两条路径：__complete 是 TAB 热路径不碰盘；completion 是用户显式操作
+  // 补全（--install 自己会记装配记录）。
+  if (sub !== '__complete' && sub !== 'completion') ensureCompletionInstalled();
   if (sub === 'status') {
     const flags = process.argv.slice(3);
     await runStatus({ kill: flags.includes('--kill'), all: flags.includes('--all') });
