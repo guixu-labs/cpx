@@ -7,10 +7,13 @@
 // See LICENSE in the root of the software repository for the full text of the License.
 
 // cpx argument parsing: reserved flags (--agent and a few legacy ones) are
-// consumed by cpx anywhere on the command line and NEVER forwarded to the
-// agent — forwarding unknown flags would make e.g. `cpx opencode --autoupload`
-// hand the flag to opencode, which prints help and exits with zero capture.
+// consumed by cpx and NEVER forwarded to the agent — forwarding unknown flags
+// would make e.g. `cpx opencode --autoupload` hand the flag to opencode, which
+// prints help and exits with zero capture.
 // All other positional args pass through unchanged.
+// --agent is cpx's own flag only BEFORE the agent command (`cpx --agent claude …`):
+// agents have an --agent flag of their own (opencode: `opencode run --agent <name>`,
+// used by every opsbot node session), and that one belongs to the agent.
 
 export type AgentProfile = 'claude' | 'opencode' | 'cannbot' | 'codex' | 'dsh' | 'openai' | 'generic';
 
@@ -30,14 +33,16 @@ export function parseArgs(argv: string[]): CpxArgs {
   const args = argv.slice(2);
   let profile: AgentProfile | null = null;
   const rest: string[] = [];
+  let seenCommand = false; // 是否已遇到要启动的命令（第一个不以 - 开头的词）
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a === '--agent' && args[i + 1]) { profile = args[i + 1] as AgentProfile; i++; continue; }
+    if (!seenCommand && a === '--agent' && args[i + 1]) { profile = args[i + 1] as AgentProfile; i++; continue; }
     if (SILENT_FLAGS.has(a)) {
       // Value-taking variants: also swallow the following token
       if (a !== '--autoupload' && a !== '--baseline' && args[i + 1] !== undefined) i++;
       continue;
     }
+    if (!a.startsWith('-')) seenCommand = true;
     rest.push(a);
   }
   let rest2 = rest;
