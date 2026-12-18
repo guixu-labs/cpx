@@ -107,6 +107,46 @@ export function readAuthProvidersFromFile(authJsonPath: string): string[] {
   }
 }
 
+export function readCustomProvidersFromConfig(cfg: Record<string, unknown>): Record<string, string> {
+  const out: Record<string, string> = {};
+  const provider = cfg.provider;
+  if (!provider || typeof provider !== 'object') return out;
+  for (const [id, def] of Object.entries(provider as Record<string, unknown>)) {
+    if (!def || typeof def !== 'object') continue;
+    const baseURL = (def as { options?: { baseURL?: unknown } }).options?.baseURL;
+    if (typeof baseURL === 'string' && baseURL) out[id] = baseURL;
+  }
+  return out;
+}
+
+// 调用方已经写好的内联配置 OPENCODE_CONFIG_CONTENT（编排工具用它把 provider 的 npm /
+// apiKey / models、MCP 等传给 opencode）。它与配置文件同权重：cpx 注入时必须在它的
+// 基础上改——整体替换会让这些定义丢失，opencode 直接起不来。原样解析（{env:NAME}
+// 占位不动，交给 opencode 自己替换）；解析不了返回 null。
+export function readInlineConfigContent(env: NodeJS.ProcessEnv = process.env): Record<string, unknown> | null {
+  const raw = env.OPENCODE_CONFIG_CONTENT;
+  if (!raw || !raw.trim()) return null;
+  try {
+    const obj = JSON.parse(stripTrailingCommas(stripJsoncComments(raw))) as unknown;
+    return obj && typeof obj === 'object' && !Array.isArray(obj) ? (obj as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+// 内联配置里各 provider 的真实上游：baseURL 里的 {env:NAME} 按环境变量替换
+// （代理要转发到具体地址）。变量不存在的保留占位，随下面这条规则一起不产出。
+export function readCustomProvidersFromInlineConfig(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const cfg = readInlineConfigContent(env);
+  if (!cfg) return {};
+  const out: Record<string, string> = {};
+  for (const [id, baseURL] of Object.entries(readCustomProvidersFromConfig(cfg))) {
+    const resolved = baseURL.replace(/\{env:([A-Za-z_][A-Za-z0-9_]*)\}/g, (whole, name: string) => env[name] ?? whole);
+    if (resolved && !resolved.includes('{env:')) out[id] = resolved;
+  }
+  return out;
+}
+
 // 用户 opencode 配置的自定义 provider：provider.<id>.options.baseURL →
 // { id: baseURL }。cannbot（opencode 系 fork）双配置根都查，先 cannbot 后
 // opencode（与 cannbotGatewayUpstream 的根序一致），同 id 首见即定（先到根
@@ -117,13 +157,9 @@ export function readCustomProvidersFromRoots(roots: string[]): Record<string, st
     for (const name of ['opencode.json', 'opencode.jsonc']) {
       const cfg = parseConfigFile(path.join(root, name));
       if (!cfg) continue;
-      const provider = cfg.provider;
-      if (!provider || typeof provider !== 'object') continue;
-      for (const [id, def] of Object.entries(provider as Record<string, unknown>)) {
-        if (out[id]) continue; // 先到根优先
-        if (!def || typeof def !== 'object') continue;
-        const baseURL = (def as { options?: { baseURL?: unknown } }).options?.baseURL;
-        if (typeof baseURL === 'string' && baseURL) out[id] = baseURL;
+      const found = readCustomProvidersFromConfig(cfg);
+      for (const [id, baseURL] of Object.entries(found)) {
+        if (!out[id]) out[id] = baseURL; // 先到根优先
       }
       break; // 该根已解析成功（.json 优先于 .jsonc），不再试下一个文件名
     }

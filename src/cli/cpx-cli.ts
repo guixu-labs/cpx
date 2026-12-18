@@ -16,7 +16,7 @@ import { sessionFilePath, sidsFilePath, resolveCapturePath, compressCaptureFile,
 import { readEnvelopeWithLegacy } from '../envelope.ts';
 import { VERSION, VERSION_DISPLAY } from '../version.ts';
 import { redactString } from '../redactor.ts';
-import { parseOpencodeProvider, readAuthProvidersFromFile, readCustomProvidersFromRoots, resolveProviderIds, opencodeConfigRoots, readModelsDevUpstreams } from './opencode-providers';
+import { parseOpencodeProvider, readAuthProvidersFromFile, readCustomProvidersFromInlineConfig, readCustomProvidersFromRoots, readInlineConfigContent, resolveProviderIds, opencodeConfigRoots, readModelsDevUpstreams } from './opencode-providers';
 import { codexAuthPath } from './codex-providers';
 import { parseCodexSubcommands } from './codex-args';
 import { discoverCodexCapture, applyCodexCapture, type CodexCaptureDiscovery } from './codex-overrides';
@@ -197,7 +197,11 @@ function collectOpencodeProviders(): { auth: string[]; custom: Record<string, st
   if (!collectedProviders) {
     collectedProviders = {
       auth: readAuthProvidersFromFile(path.join(opencodeDataDir(), 'auth.json')),
-      custom: readCustomProvidersFromRoots(opencodeConfigRoots()),
+      custom: {
+        ...readCustomProvidersFromRoots(opencodeConfigRoots()),
+        // 调用方写好的内联配置优先于配置文件（与 opencode 自身对 OPENCODE_CONFIG_CONTENT 的优先级一致）
+        ...readCustomProvidersFromInlineConfig(),
+      },
     };
   }
   return collectedProviders;
@@ -456,11 +460,20 @@ function buildLaunch(profile: AgentProfile, proxyPort: number, claude: ClaudeAut
       // Caller validates the list is non-empty before starting the proxy
       // (cannbot 恒非空：内建 cannbot 项保底).
       const providerIds = resolveProviderIdsFor(profile, agentArgs);
-      const provider: Record<string, { options: { baseURL: string } }> = {};
-      for (const id of providerIds) provider[id] = { options: { baseURL: `${proxyUrl}/${id}/` } };
+      // 调用方已经写好的内联配置原样保留（provider 的 npm / apiKey / models、MCP 等），
+      // 只把本次要捕获的 provider 的 baseURL 改成代理地址；没有内联配置时才从空对象开始。
+      const inline = readInlineConfigContent();
+      const config: Record<string, unknown> = inline ? structuredClone(inline) : {};
+      const provider: Record<string, unknown> = { ...((config.provider as Record<string, unknown> | undefined) ?? {}) };
+      for (const id of providerIds) {
+        const existing = (config.provider as Record<string, unknown> | undefined)?.[id];
+        const options = (existing as { options?: Record<string, unknown> } | undefined)?.options;
+        provider[id] = { ...(existing as Record<string, unknown> | undefined), options: { ...options, baseURL: `${proxyUrl}/${id}/` } };
+      }
+      config.provider = provider;
       // 2.x 必须 --standalone（私有服务）才能让上面的注入落到真正发 LLM 调用
       // 的进程上；1.x 无此 flag，探测后按位置规则注入（见 withStandalone）。
-      return { env: { OPENCODE_CONFIG_CONTENT: JSON.stringify({ provider }) }, args: withStandalone(agentCmd, agentArgs) };
+      return { env: { OPENCODE_CONFIG_CONTENT: JSON.stringify(config) }, args: withStandalone(agentCmd, agentArgs) };
     }
     case 'codex': {
       // codex 捕获注入的组合层（发现/归并/注入构造全部收在 codex-overrides.ts

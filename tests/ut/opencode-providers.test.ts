@@ -28,6 +28,8 @@ import {
   opencodeProjectConfigRoots,
   opencodeConfigRoots,
   readModelsDevUpstreams,
+  readInlineConfigContent,
+  readCustomProvidersFromInlineConfig,
 } from '../../src/cli/opencode-providers';
 
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'opencode-providers-test-'));
@@ -351,5 +353,39 @@ describe('readModelsDevUpstreams（opencode 2.x catalog 缓存）', () => {
     writeModelsJson(cacheDir, { 'example-cn': { api: 'https://legacy.example.com/v1' } });
     const r = readModelsDevUpstreams({ dataDir, cacheDir });
     expect(r).toEqual({ 'example-cn': 'https://legacy.example.com/v1' });
+  });
+});
+
+// 回归：编排工具（如 opsbot）把 provider 的 npm / apiKey / models、MCP 写在
+// OPENCODE_CONFIG_CONTENT 里传给 opencode。修复前 cpx 整体替换这个变量，只剩
+// baseURL → provider 定义与 MCP 全部丢失，opencode 报 Unexpected server error。
+describe('OPENCODE_CONFIG_CONTENT 内联配置', () => {
+  const inline = {
+    provider: { volcengine: { npm: '@ai-sdk/openai-compatible', options: { baseURL: 'https://gw.example.com/v1', apiKey: 'k' }, models: { 'm-1': { name: 'm-1' } } } },
+    compaction: { auto: true },
+    mcp: { gate: { type: 'remote', url: 'http://127.0.0.1:1/mcp' } },
+  };
+
+  it('readInlineConfigContent：原样解析，占位写法不替换', () => {
+    const cfg = readInlineConfigContent({ OPENCODE_CONFIG_CONTENT: JSON.stringify(inline) });
+    expect(cfg).toEqual(inline);
+    const withEnv = readInlineConfigContent({ OPENCODE_CONFIG_CONTENT: '{"provider":{"p":{"options":{"baseURL":"{env:GW_URL}/v1"}}}}' });
+    expect((withEnv!.provider as any).p.options.baseURL).toBe('{env:GW_URL}/v1');
+  });
+
+  it('readInlineConfigContent：未设置、空白、非对象、畸形 → null', () => {
+    expect(readInlineConfigContent({})).toBeNull();
+    expect(readInlineConfigContent({ OPENCODE_CONFIG_CONTENT: '  ' })).toBeNull();
+    expect(readInlineConfigContent({ OPENCODE_CONFIG_CONTENT: '[1,2]' })).toBeNull();
+    expect(readInlineConfigContent({ OPENCODE_CONFIG_CONTENT: '{not json' })).toBeNull();
+  });
+
+  it('readCustomProvidersFromInlineConfig：baseURL 即上游；{env:NAME} 按环境变量替换', () => {
+    const out = readCustomProvidersFromInlineConfig({ OPENCODE_CONFIG_CONTENT: JSON.stringify(inline), GW_URL: 'https://real.example.com' });
+    expect(out).toEqual({ volcengine: 'https://gw.example.com/v1' });
+    const envUrl = readCustomProvidersFromInlineConfig({ OPENCODE_CONFIG_CONTENT: '{"provider":{"p":{"options":{"baseURL":"{env:GW_URL}/v1"}}}}', GW_URL: 'https://real.example.com' });
+    expect(envUrl).toEqual({ p: 'https://real.example.com/v1' });
+    expect(readCustomProvidersFromInlineConfig({ OPENCODE_CONFIG_CONTENT: '{"provider":{"p":{"options":{"baseURL":"{env:MISSING}/v1"}}}}' })).toEqual({});
+    expect(readCustomProvidersFromInlineConfig({})).toEqual({});
   });
 });
