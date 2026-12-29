@@ -27,7 +27,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import type { ProxyRecord, AnthropicContentBlock, AnthropicUsage, OpenAIUsage } from './types';
-import { sessionFilePath, subagentFilePath, subagentMetaPath, sessionMetaPath, appendClaudeLine, writeMeta } from './writer';
+import { sessionFilePath, subagentFilePath, subagentMetaPath, sessionMetaPath, appendClaudeLine, writeMeta, agentCwd } from './writer';
 import {
   opencodeEmitStateFor,
   dispatchRegistryFor,
@@ -231,6 +231,7 @@ export function emit(rec: ProxyRecord): void {
           protocol: 'openai',
           ...(agent.framework === 'cannbot' ? { ccVersion: agentVersionOf(rec.userAgent) } : {}),
           sid: mainSid,
+          cwd: agentCwd(),
         }),
       });
     }
@@ -389,6 +390,7 @@ export function emit(rec: ProxyRecord): void {
       ttftMs: rec.ttftMs ?? undefined,
       stopReason: rec.response.stop_reason ?? undefined,
       status: rec.response.status,
+      error: rec.response.error ?? undefined,
       // 思考计费 token（openai 重组器自 usage.completion_tokens_details 映射）：
       // insight claude-jsonl 对 cc-wire-round v1 既有 reasoningTokens 读取通道，
       // 零 insight 改动恢复 Turn reasoning tokens。undefined 时 JSON 序列化自然

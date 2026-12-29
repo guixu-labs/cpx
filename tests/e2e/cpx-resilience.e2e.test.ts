@@ -106,8 +106,8 @@ describe('cpx 韧性与边界（5xx / SIGINT / 大体量 / gzip / 到达序 / �
     // `cpx status`：活会话可见（并行 spec 各有代理，只断言本会话的 sid 行）
     const st = await runCommand(sandbox, 'bash', ['cpx-cli', 'status']);
     expect(st.code, `status output:\n${st.output}`).toBe(0);
-    expect(st.output).toMatch(/proxy processes : \d+ running/);
-    expect(st.output).toContain(`sid ${pinned}`);
+    expect(st.output).toMatch(/正在抓取\s+: \d+ 个代理在运行/);
+    expect(st.output).toContain(`会话 ${pinned}`);
 
     // Ctrl+C：终端向前台进程组群发，cpx 与 agent 各收一份。先只发 cpx
     //（wrapper 是 exec 单进程，信号直达 cpx-cli）：cpx 的退出跟随 agent——
@@ -128,7 +128,7 @@ describe('cpx 韧性与边界（5xx / SIGINT / 大体量 / gzip / 到达序 / �
     }
     // 代理零存活（并行 spec 各有代理——只断言本会话的 sid 已从活清单消失）
     const st2 = await runCommand(sandbox, 'bash', ['cpx-cli', 'status']);
-    expect(st2.output).not.toContain(`sid ${pinned}`);
+    expect(st2.output).not.toContain(`会话 ${pinned}`);
     expect(spawnSync('pgrep', ['-f', agent.path]).status, 'sleeping agent must be gone').not.toBe(0);
   }, 120_000);
 

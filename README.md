@@ -111,7 +111,8 @@ cpx --agent openai -- <cmd>     # 显式指定 profile
 
 ```bash
 tail -F ~/.context-insight/proxy/*.jsonl     # 逐行看 wire 记录落盘
-cpx status                                   # proxy 进程状态 + 最近捕获 + 压缩率
+cpx status                                   # 正在抓哪些会话、写了多少、磁盘占用
+cpx status --watch                           # 每 2 秒刷新一次，Ctrl+C 退出
 ```
 
 **第四步：进入分析**
@@ -140,9 +141,10 @@ cpx 对 agent 完全透明：转发请求与上游响应逐字节透传、密钥
 |------|------|
 | `cpx <agent-cmd> [args...]` | 拉起捕获栈并运行 agent（命令名自动识别 profile） |
 | `cpx --agent <profile> -- <cmd>` | 显式指定 profile（`claude`/`opencode`/`cannbot`/`codex`/`dsh`/`openai`/`generic`） |
-| `cpx list` | 捕获会话清单：sid / 大小 / 框架 / 子代理数 / 压缩状态 |
-| `cpx status [--kill [--all]]` | insight/proxy 进程状态 + 最近捕获 + 压缩率；`--kill` 清理孤儿 proxy，`--all` 连活跃会话一起清 |
-| `cpx config [dedup on\|off]` | 查看/配置注入压缩（默认 off，热生效，只压缩捕获记录不改转发） |
+| `cpx list [--project <目录关键字>]` | 抓取会话清单：sid / 大小 / 框架 / 子代理数 / 压缩状态；`--project` 只看某个工作目录下抓的会话 |
+| `cpx status [--watch[=秒]] [--kill [--all]]` | 正在抓哪些会话、进行中的请求、各文件写了多少、磁盘占用；`--watch` 持续刷新；`--kill` 清理孤儿 proxy，`--all` 连活跃会话一起清 |
+| `cpx prune --days <天> \| --max-size <大小> [--imported-only] [--dry-run] [--yes]` | 清理抓取文件：只删已压缩归档、没有代理在写的会话，先列出来确认后再删；`--imported-only` 只删已经导入 insight 的 |
+| `cpx config [dedup on\|off \| max-size <大小>\|off \| keep-days <天>]` | 查看/配置注入压缩（默认 off，热生效）；`max-size` 抓取目录占用上限，会话结束时超过就自动清理超过 `keep-days`（默认 7 天）的会话 |
 | `cpx completion [bash\|zsh] [--install]` | 打印/安装 Tab 补全脚本（首次运行已自动装配，此处为手动修复入口；不带 shell 名的 `--install` 按用户环境装配） |
 | `cpx --version \| -v` | 版本号 + 生效代码路径（多仓共存时确认当前副本）；版本源在 `src/version.ts` |
 
@@ -185,7 +187,7 @@ API key / 凭据永不落盘。headers 本就不落盘；清洗的是**内容级
 | `CONTEXT_CPX_INSIGHT_BASE` | `http://localhost:21025` | insight 服务地址（自动导入；测试用 mock insight 覆写） |
 | `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` | - | 用户 HTTP 代理（clash/v2ray 等），显式配置 undici ProxyAgent |
 
-运行时配置存于 `~/.context-insight/cpx-config.json`（`cpx config` 管理）：`dedupInjection`（注入压缩，默认关闭）。`CONTEXT_PROXY_*` 其余变量（PORT / SESSION_ID / PROVIDER_UPSTREAMS / …）由 cpx-cli 内部使用，无需手动设置。
+运行时配置存于 `~/.context-insight/cpx-config.json`（`cpx config` 管理）：`dedupInjection`（注入压缩，默认关闭）、`maxCaptureBytes`（抓取目录占用上限，默认不设）、`keepDays`（自动清理不动最近多少天内的会话，默认 7）。`CONTEXT_PROXY_*` 其余变量（PORT / SESSION_ID / PROVIDER_UPSTREAMS / …）由 cpx-cli 内部使用，无需手动设置。
 
 ## 仓结构
 

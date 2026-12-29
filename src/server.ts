@@ -13,6 +13,7 @@ import { createRequire } from 'node:module';
 import { resolveSession, protocolFromPath } from './session-resolver';
 import { requestBodyForCapture } from './request-body-decoder';
 import { createReassembler, reassembleAnthropicJson, reassembleOpenAIJson, reassembleResponsesJson, type ReassembledResponse } from './stream-reassembler';
+import { ERROR_BODY_CAP, responseErrorFromBody } from './response-error';
 import { OrderedDispatcher } from './ordered-dispatch';
 import { ensureProxyDir, sessionFilePath, appendSid } from './writer';
 import { isSafeSid } from './session-resolver';
@@ -21,6 +22,7 @@ import { emit as claudeEmit } from './claude-emitter';
 import { emit as opencodeEmit } from './opencode-emitter';
 import { emit as codexEmit } from './codex-emitter';
 import { redactRecord } from './redactor';
+import { RunState, runStatePath } from './run-state';
 import type { Protocol, ProxyRecord } from './types';
 
 // Route a captured record to the right emitter. The two emitters are
@@ -77,6 +79,8 @@ let arrivalCounter = 0;
 const SHUTDOWN_GRACE_MS = 5_000;
 const SHUTDOWN_HARD_MS = 2_000;
 let inflight = 0;
+// 运行时状态文件（cpx status 读）：启动时创建，退出时删除
+let runState: RunState | null = null;
 const activeReaders = new Set<ReadableStreamDefaultReader<Uint8Array>>();
 // shutdown 宽限期到期时被我们主动取消的上游读取。reader.cancel() 让挂起的
 // read() 以 done=true「正常」返回，与上游自然结束无法区分——不登记的话
@@ -87,7 +91,7 @@ const shutdownCancelled = new WeakSet<ReadableStreamDefaultReader<Uint8Array>>()
 let shuttingDown = false;
 
 function exitWhenDrained(): void {
-  if (shuttingDown && inflight === 0) process.exit(0);
+  if (shuttingDown && inflight === 0) { runState?.remove(); process.exit(0); }
 }
 
 function shutdownProxy(): void {
@@ -95,6 +99,7 @@ function shutdownProxy(): void {
   shuttingDown = true;
   server.close();
   if (inflight === 0) {
+    runState?.remove();
     process.exit(0);
     return;
   }
@@ -106,7 +111,7 @@ function shutdownProxy(): void {
       r.cancel().catch(() => { /* 已结束 */ });
     }
   }, SHUTDOWN_GRACE_MS).unref();
-  setTimeout(() => process.exit(0), SHUTDOWN_GRACE_MS + SHUTDOWN_HARD_MS).unref();
+  setTimeout(() => { runState?.remove(); process.exit(0); }, SHUTDOWN_GRACE_MS + SHUTDOWN_HARD_MS).unref();
 }
 
 const PORT = parseInt(process.env.CONTEXT_PROXY_PORT ?? '0', 10) || 0;
@@ -236,6 +241,7 @@ async function handleProxy(req: http.IncomingMessage, res: http.ServerResponse, 
   const dumpId = wireDump?.request({ method: req.method, url: req.url ?? '', headers: { ...req.headers }, body: bodyForParsing.toString('utf-8') }) ?? null;
 
   inflight++;
+  runState?.requestStarted(receivedAt);
   try {
     let upstreamRes: Response;
     try {
@@ -268,6 +274,7 @@ async function handleProxy(req: http.IncomingMessage, res: http.ServerResponse, 
     }
   } finally {
     inflight--;
+    runState?.responseFinished(res.statusCode);
     if (shuttingDown) exitWhenDrained();
   }
 }
@@ -302,6 +309,9 @@ async function handleStream(
   }
 
   let dumpedText = '';
+  // 上游回 4xx / 5xx 时响应体不是事件流，重组器读不出东西：把响应体留在
+  // 这里（有上限），读完后再提取错误原因写进记录。
+  let errorBody = '';
   // 客户端感知的响应结束 = 最后一次 res.write（SSE 客户端收到终止事件即
   // 执行工具并发下一请求、不等流关闭——completedAt 含 dump I/O 等尾段
   // 开销，用它当响应结束会与下一轮 receivedAt 倒挂，见 ProxyRecord 注释）
@@ -345,6 +355,7 @@ async function handleStream(
       if (done) break;
       if (value) {
         const chunk = decoder.decode(value, { stream: true });
+        if (upstreamRes.status >= 400 && errorBody.length < ERROR_BODY_CAP) errorBody += chunk;
         captureChunk(chunk);
         if (!clientGone) res.write(value);
         lastByteAt = Date.now();
@@ -371,6 +382,7 @@ async function handleStream(
   // writeHead(500) 二次抛 ERR_HTTP_HEADERS_SENT → 进程崩）
   const completedAt = Date.now();
   const reassembled = reassembler.result();
+  if (!reassembled.error && upstreamRes.status >= 400) reassembled.error = responseErrorFromBody(upstreamRes.status, errorBody);
   const ttftMs = reassembled.firstTokenAt != null ? reassembled.firstTokenAt - receivedAt : null;
   // submit 在 res.end() 前：到达序缓冲保证后继记录先于此响应结束前不会
   // 落盘（见 ordered-dispatch.ts）。buildRecord 抛错时提交 null 推进序列，
@@ -461,8 +473,11 @@ async function handleNonStream(
         ? reassembleResponsesJson(json)
         : reassembleOpenAIJson(json);
   } catch {
-    reassembled = { model: null, stop_reason: null, content: [], usage: null };
+    reassembled = { model: null, stop_reason: null, content: [], usage: null, error: null };
   }
+  // 错误体（anthropic / openai / 兼容网关各种写法）在这里提取：上面的重组只认
+  // 正常响应的字段，读不到 error.type / error.message
+  if (!reassembled.error) reassembled.error = responseErrorFromBody(upstreamRes.status, text);
 
   // Persist before sending the response to the client (same race fix as handleStream).
   const completedAt = Date.now();
@@ -519,6 +534,7 @@ function buildRecord(
       stop_reason: reassembled.stop_reason,
       content: reassembled.content,
       usage: reassembled.usage,
+      error: reassembled.error,
     },
     xSessionId,
     parentSessionId,
@@ -566,6 +582,7 @@ server.listen(PORT, '127.0.0.1', () => {
   // confusing manual imports. The emitter's append keeps writing to it.
   if (SESSION_ID) {
     try { fs.closeSync(fs.openSync(sessionFilePath(SESSION_ID), 'a')); } catch { /* best-effort */ }
+    try { runState = new RunState(runStatePath(SESSION_ID), { pid: process.pid, port, sid: SESSION_ID }); } catch { /* 状态文件写不出来不影响抓取 */ }
   }
   console.log(`[cpx] listening on http://127.0.0.1:${port}`);
   if (process.send) process.send({ type: 'listening', port });

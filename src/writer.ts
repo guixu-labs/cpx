@@ -84,6 +84,27 @@ export function sessionMetaPath(sid: string): string {
   return path.join(dir(), `${captureStem(sid)}.meta.json`);
 }
 
+/** agent 的工作目录：cpx 启动代理时通过 CONTEXT_PROXY_CWD 传入，写进会话 meta 的
+ *  cwd 字段（`cpx list --project` 按它筛选）。没有传时返回 undefined，不写字段。 */
+export function agentCwd(): string | undefined {
+  const v = process.env.CONTEXT_PROXY_CWD?.trim();
+  return v ? path.resolve(v) : undefined;
+}
+
+/** 在已有的会话 meta 上补充字段（保持原字段不变）。文件不存在、不是 cpx 写的
+ *  会话 meta 或者读不出来时什么都不做。 */
+export function updateSessionMeta(sid: string, patch: Record<string, unknown>): void {
+  const metaPath = sessionMetaPath(sid);
+  try {
+    if (!fs.existsSync(metaPath)) return;
+    const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8')) as { x_lake?: { schema?: string; data?: Record<string, unknown> } };
+    const xb = meta.x_lake;
+    if (xb?.schema !== 'cc-session-meta' || xb.data?.producer !== 'cpx') return;
+    Object.assign(xb.data, patch);
+    fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2) + '\n');
+  } catch { /* meta 缺失或内容不对：不写 */ }
+}
+
 // Per-run manifest: the proxy appends every sid it emitted a record for.
 // With header-based routing the capture sid is claude's REAL session id
 // (differs from cpx's pinned sid; /resume can add more mid-run), so cpx reads

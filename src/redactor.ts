@@ -186,5 +186,7 @@ export function redactRecord(rec: ProxyRecord): ProxyRecord {
   }
   redactInPlace(rec.request.body);
   redactInPlace(rec.response.content);
+  // 上游错误体原文可能回显请求里的密钥（鉴权失败时有的网关会带回来）
+  if (rec.response.error) redactInPlace(rec.response.error);
   return rec;
 }

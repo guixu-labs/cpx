@@ -6,13 +6,17 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 
-import type { AnthropicContentBlock, AnthropicUsage, Protocol } from './types';
+import type { AnthropicContentBlock, AnthropicUsage, Protocol, ResponseError } from './types';
+import { responseErrorFromJson } from './response-error';
 
 export interface ReassembledResponse {
   model: string | null;
   stop_reason: string | null;
   content: AnthropicContentBlock[];
   usage: AnthropicUsage | null;
+  // 流里出现的 error 事件（anthropic / responses 的 type=error、openai 的 error 字段）。
+  // 非流式的错误体由 server.ts 直接从响应文本里读，不经过重组器。
+  error: ResponseError | null;
   // Absolute ms (Date.now()) of the first streamed content token arriving.
   // Null for non-stream responses. Server computes ttftMs = firstTokenAt − receivedAt.
   firstTokenAt?: number | null;
@@ -47,6 +51,7 @@ class AnthropicReassembler implements Reassembler {
   private stopReason: string | null = null;
   private usage: AnthropicUsage = {};
   private buffer = '';
+  private error: ResponseError | null = null;
   private firstTokenAt: number | null = null;
 
   feed(chunk: string): void {
@@ -70,6 +75,7 @@ class AnthropicReassembler implements Reassembler {
       return;
     }
     if (typeof event !== 'object' || event === null || Array.isArray(event)) return;
+    if (!this.error) this.error = responseErrorFromJson(event);
     this.handleEvent(event);
   }
 
@@ -162,7 +168,7 @@ class AnthropicReassembler implements Reassembler {
       if (b.tool_use_id) out.tool_use_id = b.tool_use_id;
       return out;
     });
-    return { model: this.model, stop_reason: this.stopReason, content, usage: this.usage, firstTokenAt: this.firstTokenAt };
+    return { model: this.model, stop_reason: this.stopReason, content, usage: this.usage, firstTokenAt: this.firstTokenAt, error: this.error };
   }
 }
 
@@ -182,6 +188,7 @@ class OpenAIReassembler implements Reassembler {
   private toolCalls: { id: string; name: string; args: string }[] = [];
   private usage: AnthropicUsage | null = null;
   private buffer = '';
+  private error: ResponseError | null = null;
   private firstTokenAt: number | null = null;
 
   feed(chunk: string): void {
@@ -205,6 +212,7 @@ class OpenAIReassembler implements Reassembler {
       return;
     }
     if (typeof event !== 'object' || event === null || Array.isArray(event)) return;
+    if (!this.error) this.error = responseErrorFromJson(event);
     if (typeof event.model === 'string') this.model = event.model;
     const choices = event.choices as Array<Record<string, unknown>> | undefined;
     if (choices && choices.length > 0) {
@@ -281,7 +289,7 @@ class OpenAIReassembler implements Reassembler {
       }
       content.push({ type: 'tool_use', id: tc.id, name: tc.name, input });
     }
-    return { model: this.model, stop_reason: this.stopReason, content, usage: this.usage, firstTokenAt: this.firstTokenAt };
+    return { model: this.model, stop_reason: this.stopReason, content, usage: this.usage, firstTokenAt: this.firstTokenAt, error: this.error };
   }
 }
 
@@ -300,6 +308,7 @@ class ResponsesApiReassembler implements Reassembler {
     input?: Record<string, unknown>;
   }>();
   private buffer = '';
+  private error: ResponseError | null = null;
 
   feed(chunk: string): void {
     this.buffer += chunk;
@@ -318,6 +327,7 @@ class ResponsesApiReassembler implements Reassembler {
     let event: Record<string, unknown>;
     try { event = JSON.parse(data); } catch { return; }
     if (typeof event !== 'object' || event === null || Array.isArray(event)) return;
+    if (!this.error) this.error = responseErrorFromJson(event);
     this.handleEvent(event);
   }
 
@@ -454,7 +464,7 @@ class ResponsesApiReassembler implements Reassembler {
         content.push({ type: 'tool_use', id: item.id ?? '', name: item.name ?? '', input: input ?? {} });
       }
     }
-    return { model: this.model, stop_reason: this.stopReason, content, usage: this.usage, firstTokenAt: this.firstTokenAt };
+    return { model: this.model, stop_reason: this.stopReason, content, usage: this.usage, firstTokenAt: this.firstTokenAt, error: this.error };
   }
 }
 
@@ -469,6 +479,7 @@ export function reassembleAnthropicJson(json: Record<string, unknown>): Reassemb
     stop_reason: (json.stop_reason as string) ?? null,
     content: Array.isArray(json.content) ? json.content as AnthropicContentBlock[] : [],
     usage: (json.usage as AnthropicUsage) ?? null,
+    error: null,
   };
 }
 
@@ -506,6 +517,7 @@ export function reassembleOpenAIJson(json: Record<string, unknown>): Reassembled
     stop_reason: (choice?.finish_reason as string) ?? null,
     content,
     usage,
+    error: null,
   };
 }
 
@@ -555,5 +567,6 @@ export function reassembleResponsesJson(json: Record<string, unknown>): Reassemb
     stop_reason: (json.status as string) ?? null,
     content,
     usage,
+    error: null,
   };
 }

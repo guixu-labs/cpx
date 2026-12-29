@@ -59,6 +59,13 @@ export interface OpenAIMessage {
   content?: string | OpenAIContentBlock[] | null;
 }
 
+/** 上游失败响应的原因，见 src/response-error.ts */
+export interface ResponseError {
+  type: string | null;
+  message: string | null;
+  excerpt: string | null;
+}
+
 export interface ProxyRecord {
   sid: string;
   protocol: Protocol;
@@ -91,6 +98,9 @@ export interface ProxyRecord {
     stop_reason: string | null;
     content: AnthropicContentBlock[] | unknown;
     usage: AnthropicUsage | OpenAIUsage | null;
+    /** 上游回的错误（限流、鉴权失败、网关报错，或 200 的流里夹的 error 事件）。
+     *  正常响应没有这个字段。写入抓取文件前经过脱敏。 */
+    error?: ResponseError | null;
   };
   // opencode sends `x-session-id`/`x-session-affinity` headers (value: ses_xxx).
   // Subagents are child sessions with a DIFFERENT x-session-id, so this is the
