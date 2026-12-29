@@ -41,7 +41,30 @@ child.on('error', (e) => {
   console.error(`[cpx] 启动失败: ${e instanceof Error ? e.message : e}`)
   process.exit(1)
 })
+
+// 信号转发：本启动器只是外层薄壳，真正的生命周期（代理、agent、收尾）都在
+// 子进程 cpx-cli 里。此前只注册了 error/exit——`kill <cpx 的 pid>` 只结束外层，
+// cpx-cli、代理和 agent 全部继续运行。现在外层收到 SIGTERM / SIGINT / SIGHUP
+// 就转发给子进程，自己留下等它退出（子进程的收尾：停代理 → 压缩 → 导入，
+// 都在它那边完成）。终端 Ctrl+C 是发给整个前台进程组的，子进程同样会收到
+// 一份；多转发的这一份由 cpx-cli 按极短间隔的重复信号丢弃，不会把一次
+// Ctrl+C 当成两次。
+//
+// 退出码约定（与仓内 cpx-child-exit-code.e2e.test.ts 一致）：子进程正常退出
+// → 原样透传它的退出码；子进程被信号杀死 → 外层以 shell 惯例 128 + 信号编号
+// 退出，调用方看到的结果与直接运行 cpx-cli 相同。
+const SIGNAL_EXIT_CODES = { SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGKILL: 9, SIGTERM: 15 }
+// 只转发可捕获的信号；SIGKILL 无法注册 handler（libuv 报 uv_signal_start EINVAL），
+// 它只出现在上面的退出码映射里（子进程被外部 SIGKILL 时）。
+for (const signal of ['SIGHUP', 'SIGINT', 'SIGQUIT', 'SIGTERM']) {
+  process.on(signal, () => {
+    if (child.exitCode !== null || child.signalCode !== null) return // 子进程已退出，exit 事件马上到
+    try { child.kill(signal) } catch { /* 已退出 */ }
+  })
+}
 child.on('exit', (code, signal) => {
-  if (signal) process.exit(code ?? 1)
+  if (signal) {
+    process.exit(128 + (SIGNAL_EXIT_CODES[signal] ?? 0))
+  }
   process.exit(code ?? 0)
 })

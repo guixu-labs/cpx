@@ -15,6 +15,8 @@ import { requestBodyForCapture } from './request-body-decoder';
 import { createReassembler, reassembleAnthropicJson, reassembleOpenAIJson, reassembleResponsesJson, type ReassembledResponse } from './stream-reassembler';
 import { OrderedDispatcher } from './ordered-dispatch';
 import { ensureProxyDir, sessionFilePath, appendSid } from './writer';
+import { isSafeSid } from './session-resolver';
+import { WireDumper, DUMP_BODY_CAP } from './wire-dump';
 import { emit as claudeEmit } from './claude-emitter';
 import { emit as opencodeEmit } from './opencode-emitter';
 import { emit as codexEmit } from './codex-emitter';
@@ -27,9 +29,27 @@ import type { Protocol, ProxyRecord } from './types';
 // adapter consumes either. First emit per sid lands in the <pinned>.sids
 // manifest so cpx knows at exit which capture files this run produced.
 const emittedSids = new Set<string>();
+// 「无法归属」告警去重：同一个坏值逐请求出现时只说明一次
+const unattributableWarned = new Set<string>();
 function dispatchEmit(rec: ProxyRecord): void {
   // 落盘前清洗（唯一入口：所有 emitter 的数据都经这里进 jsonl）
   redactRecord(rec);
+  // 会话标识前置校验：x-session-id / x-parent-session-id 是原始请求头，
+  // emitter 直接拿它们拼子代理路径（<父sid>/subagents/<子id>）。合法的
+  // 会话标识只有一处定义（session-resolver.isSafeSid），这里统一过一遍；
+  // 不合法的值按「无法归属」处理：置空（记录退回主会话文件，不落盘到
+  // 子代理目录，更不会落到捕获目录之外）并说明一次。writer 的路径 helper
+  // 另有同一条校验兜底——任何绕过这里的调用点也拼不出越界路径。
+  for (const kind of ['xSessionId', 'parentSessionId'] as const) {
+    const v = rec[kind];
+    if (v != null && !isSafeSid(v)) {
+      if (!unattributableWarned.has(v)) {
+        unattributableWarned.add(v);
+        console.error(`[proxy] 记录无法归属到子代理：${kind} 不是合法的会话标识 ${JSON.stringify(v).slice(0, 80)}，已忽略该标识（记录按主会话落盘，不写子代理目录）`);
+      }
+      rec[kind] = null;
+    }
+  }
   // Child sessions file under their PARENT's tree (x-parent-session-id), so
   // only parent/main sids belong in the manifest cpx imports from.
   if (SESSION_ID && !rec.parentSessionId && !emittedSids.has(rec.sid)) {
@@ -45,6 +65,49 @@ function dispatchEmit(rec: ProxyRecord): void {
 // ordered-dispatch.ts 头注：子代理首轮可能先于派发轮完成）。
 const orderedDispatch = new OrderedDispatcher(dispatchEmit);
 let arrivalCounter = 0;
+
+// ── SIGTERM 收尾：把进行中的记录写盘再退出 ──────────────────────────
+// cpx-cli 停代理（会话收尾 / `cpx status --kill`）发的是 SIGTERM。此前
+// 代理没有任何信号处理，SIGTERM 直接杀进程：正在传输的流式记录（agent
+// 已收到大半响应）整条丢失，cpx-cli 那边「先发 SIGTERM 再等 800ms」的
+// 等待也就不起作用。现在：停止接入新连接 → 等进行中的请求把自己的记录
+// 落盘（handleProxy 返回即已 submit）→ 退出。等待有上限：到期仍有请求
+// 挂着（上游还在慢慢吐字、客户端也没断开），就取消这些请求的上游读取，
+// 让它们按「已收到的部分」立即落盘，然后再给一段硬上限退出。
+const SHUTDOWN_GRACE_MS = 5_000;
+const SHUTDOWN_HARD_MS = 2_000;
+let inflight = 0;
+const activeReaders = new Set<ReadableStreamDefaultReader<Uint8Array>>();
+// shutdown 宽限期到期时被我们主动取消的上游读取。reader.cancel() 让挂起的
+// read() 以 done=true「正常」返回，与上游自然结束无法区分——不登记的话
+// 读循环会把半截内容当完整响应 res.end()，客户端收到一个静默截断的 200。
+// 取消前先登记，读循环据此改走「上游中断」分支（记录按已收到部分落盘，
+// 客户端连接销毁而不是假装正常收尾）。
+const shutdownCancelled = new WeakSet<ReadableStreamDefaultReader<Uint8Array>>();
+let shuttingDown = false;
+
+function exitWhenDrained(): void {
+  if (shuttingDown && inflight === 0) process.exit(0);
+}
+
+function shutdownProxy(): void {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  server.close();
+  if (inflight === 0) {
+    process.exit(0);
+    return;
+  }
+  console.error(`[cpx] SIGTERM：等待 ${inflight} 个进行中的请求写盘…`);
+  setTimeout(() => {
+    for (const r of activeReaders) {
+      // 先登记再取消：读循环靠这份登记区分「被 shutdown 取消」与「上游自然结束」
+      shutdownCancelled.add(r);
+      r.cancel().catch(() => { /* 已结束 */ });
+    }
+  }, SHUTDOWN_GRACE_MS).unref();
+  setTimeout(() => process.exit(0), SHUTDOWN_GRACE_MS + SHUTDOWN_HARD_MS).unref();
+}
 
 const PORT = parseInt(process.env.CONTEXT_PROXY_PORT ?? '0', 10) || 0;
 const SESSION_ID = process.env.CONTEXT_PROXY_SESSION_ID ?? '';
@@ -87,45 +150,11 @@ if (envHttpProxy) {
 }
 
 // 原始 wire 落盘（协议观测/排障专用，CONTEXT_PROXY_DUMP_DIR=/path 开启）：
-// 每个被代理的调用写一对 <seq>-request.json + <seq>-response.txt。请求头里
-// 的敏感项（authorization/cookie/api-key/token）打码，body 逐字保留（解码后
-// 的可读形态）。与捕获管线（PROXY_DIR）完全分离——这是回答 wire 格式问题的
-// 调试工具（如 codex 子代理路由信号验证），不参与任何 emitter 消费。
-const DUMP_DIR = process.env.CONTEXT_PROXY_DUMP_DIR ?? '';
-let dumpSeq = 0;
-// 请求体与 SSE 响应都可能很大（真机单会话 386 请求 / 18M tokens）：观测
-// 目标是事件形状而非全量内容，超限截断保内存（按字符计，中文内容字节数
-// 约为字符数 3 倍，量级足够）。
-const DUMP_BODY_CAP = 8 * 1024 * 1024;
-
-function capDumpText(text: string): string {
-  return text.length > DUMP_BODY_CAP
-    ? `${text.slice(0, DUMP_BODY_CAP)}\n…[dump truncated at ${DUMP_BODY_CAP} chars]`
-    : text;
-}
-
-function dumpWireRequest(req: http.IncomingMessage, decodedBody: string): string | null {
-  if (!DUMP_DIR) return null;
-  const seq = String(++dumpSeq).padStart(4, '0');
-  try {
-    fs.mkdirSync(DUMP_DIR, { recursive: true });
-    const headers: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(req.headers)) {
-      headers[k] = /authorization|cookie|api-key|token|session|key/i.test(k) ? '***' : v;
-    }
-    fs.writeFileSync(path.join(DUMP_DIR, `${seq}-request.json`), JSON.stringify({
-      seq, method: req.method, url: req.url, headers, body: capDumpText(decodedBody),
-    }, null, 2));
-  } catch { /* best-effort：dump 失败绝不影响代理 */ }
-  return seq;
-}
-
-function dumpWireResponse(seq: string | null, status: number, contentType: string, text: string): void {
-  if (!seq || !DUMP_DIR) return;
-  try {
-    fs.writeFileSync(path.join(DUMP_DIR, `${seq}-response.txt`), `HTTP ${status}  content-type: ${contentType}\n\n${capDumpText(text)}`);
-  } catch { /* best-effort */ }
-}
+// 每个被代理的调用写一对 <seq>-request.json + <seq>-response.txt。写出前全部
+// 过 redactor（url 查询串 / headers / body / 响应体）——排障要的是形状，
+// 不是密钥明文（实现与说明见 wire-dump.ts）。与捕获管线（PROXY_DIR）完全
+// 分离，不参与任何 emitter 消费。
+const wireDump = process.env.CONTEXT_PROXY_DUMP_DIR ? new WireDumper(process.env.CONTEXT_PROXY_DUMP_DIR) : null;
 
 function upstreamBase(protocol: Protocol): string {
   if (protocol === 'anthropic') return ANTHROPIC_UPSTREAM;
@@ -204,34 +233,42 @@ async function handleProxy(req: http.IncomingMessage, res: http.ServerResponse, 
   const arrivalSeq = ++arrivalCounter;
   const isSseRequested = parsedBody != null &&
     (parsedBody as { stream?: unknown }).stream === true;
-  const dumpId = dumpWireRequest(req, bodyForParsing.toString('utf-8'));
+  const dumpId = wireDump?.request({ method: req.method, url: req.url ?? '', headers: { ...req.headers }, body: bodyForParsing.toString('utf-8') }) ?? null;
 
-  let upstreamRes: Response;
+  inflight++;
   try {
-    upstreamRes = await fetch(upstreamUrl, {
-      method: req.method ?? 'POST',
-      headers: forwardHeaders,
-      body: body.length > 0 ? new Uint8Array(body) : undefined,
-    });
-  } catch (err) {
-    orderedDispatch.submit(arrivalSeq, null);
-    res.writeHead(502, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ error: 'upstream unreachable', detail: String(err) }));
-    return;
-  }
+    let upstreamRes: Response;
+    try {
+      upstreamRes = await fetch(upstreamUrl, {
+        method: req.method ?? 'POST',
+        headers: forwardHeaders,
+        body: body.length > 0 ? new Uint8Array(body) : undefined,
+      });
+    } catch (err) {
+      orderedDispatch.submit(arrivalSeq, null);
+      if (!res.destroyed) {
+        res.writeHead(502, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'upstream unreachable', detail: String(err) }));
+      }
+      return;
+    }
 
-  const respContentType = upstreamRes.headers.get('content-type') ?? '';
-  const isSseResponse = respContentType.includes('text/event-stream');
+    const respContentType = upstreamRes.headers.get('content-type') ?? '';
+    const isSseResponse = respContentType.includes('text/event-stream');
 
-  for (const [k, v] of upstreamRes.headers) {
-    if (k.toLowerCase() === 'content-encoding' || k.toLowerCase() === 'content-length') continue;
-    res.setHeader(k, v);
-  }
+    for (const [k, v] of upstreamRes.headers) {
+      if (k.toLowerCase() === 'content-encoding' || k.toLowerCase() === 'content-length') continue;
+      res.setHeader(k, v);
+    }
 
-  if (isSseResponse || isSseRequested) {
-    await handleStream(req, res, upstreamRes, sid, protocol, parsedBody, receivedAt, arrivalSeq, dumpId, respContentType);
-  } else {
-    await handleNonStream(res, upstreamRes, sid, protocol, parsedBody, receivedAt, arrivalSeq, dumpId, respContentType);
+    if (isSseResponse || isSseRequested) {
+      await handleStream(req, res, upstreamRes, sid, protocol, parsedBody, receivedAt, arrivalSeq, dumpId, respContentType);
+    } else {
+      await handleNonStream(res, upstreamRes, sid, protocol, parsedBody, receivedAt, arrivalSeq, dumpId, respContentType);
+    }
+  } finally {
+    inflight--;
+    if (shuttingDown) exitWhenDrained();
   }
 }
 
@@ -278,25 +315,53 @@ async function handleStream(
       console.error('[proxy] stream capture failed:', e instanceof Error ? e.message : e);
     }
   };
+  // 客户端断开（agent 取消请求 / 退出 / SDK 超时放弃）：取消上游读取。
+  // 不再替一个已经离开的客户端把上游读到底——省上游 token，进行中的记录
+  // 也立刻按「已收到的部分」落盘（下面照常 submit）。客户端一断就标
+  // clientGone：随后 reader.read() 的异常属于我们主动取消，不是上游故障。
+  let clientGone = false;
+  const onClientClose = () => {
+    if (res.writableEnded) return;
+    clientGone = true;
+    reader.cancel().catch(() => { /* 已结束的上游 */ });
+  };
+  res.on('close', onClientClose);
+  // 上游读取出错（连接重置 / 超时 / 中途断开）与客户端断开必须区分：
+  // 前者 agent 必须感知到失败，否则 SDK 的自动重试不触发、输出被静默截断。
+  let upstreamFailed = false;
+  activeReaders.add(reader);
   try {
     const decoder = new TextDecoder();
     for (;;) {
       const { done, value } = await reader.read();
+      // 宽限期到期被 shutdown 取消：不能当「上游正常结束」。即便这一次 read
+      // 还吐出了一个已缓冲的 chunk，后面的流也已不存在——立即停止转发并
+      // 标记失败，让下面的 res.destroy() 分支接管（否则就是一个截断的 200）。
+      if (shutdownCancelled.has(reader)) {
+        upstreamFailed = true;
+        console.error('[proxy] upstream read cancelled by shutdown (partial record persisted, client connection will be reset)');
+        break;
+      }
       if (done) break;
       if (value) {
         const chunk = decoder.decode(value, { stream: true });
         captureChunk(chunk);
-        res.write(value);
+        if (!clientGone) res.write(value);
         lastByteAt = Date.now();
         if (dumpId && dumpedText.length < DUMP_BODY_CAP) dumpedText += chunk;
       }
     }
     // flush trailing multibyte bytes
     captureChunk(decoder.decode());
-  } catch {
-    // client disconnect — still record what we captured
+  } catch (err) {
+    if (!clientGone) {
+      upstreamFailed = true;
+      console.error('[proxy] upstream stream aborted (client connection will be reset):', err instanceof Error ? err.message : err);
+    }
+  } finally {
+    activeReaders.delete(reader);
   }
-  dumpWireResponse(dumpId, upstreamRes.status, respContentType, dumpedText);
+  if (wireDump && dumpId) wireDump.response(dumpId, upstreamRes.status, respContentType, dumpedText);
 
   // Persist the record BEFORE res.end() so the client receiving the response
   // (and possibly exiting immediately, causing cpx-cli to SIGTERM this proxy)
@@ -316,6 +381,15 @@ async function handleStream(
     orderedDispatch.submit(arrivalSeq, null);
     console.error('[proxy] emit failed (capture may be incomplete):', e instanceof Error ? e.message : e);
   }
+  if (upstreamFailed) {
+    // 响应头早已发出（200 + text/event-stream），改不了状态码；也不能
+    // res.end()——那会在客户端看来是一个「正常收尾」的 200，只是内容被
+    // 截断。直接销毁连接：客户端收到网络错误（socket hang up / ECONNRESET），
+    // SDK 按传输失败走自动重试。
+    res.destroy();
+    return;
+  }
+  if (clientGone) return; // 连接已关，无事可做
   res.end();
 }
 
@@ -330,27 +404,53 @@ async function handleNonStream(
   dumpId: string | null,
   respContentType: string
 ): Promise<void> {
-  // Body read failed mid-stream（上游连接中断 / body 超时 / 解码错误）：
-  // 墓碑推进到达序后照常回错——绝不让单个失败把 dispatcher 卡死在这个
-  // seq 上（所有协议共用一个 dispatcher，卡死 = 之后全部记录只进内存缓
-  // 冲、永不落盘，捕获侧静默全丢）。master 上此路径是直调 dispatchEmit
-  // 只丢自己一条；接线 ordered-dispatch 后必须有这条兜底。
-  let text: string;
-  try {
-    text = await upstreamRes.text();
-  } catch (e) {
-    dumpWireResponse(dumpId, upstreamRes.status, respContentType, '');
-    orderedDispatch.submit(arrivalSeq, null);
-    console.error('[proxy] nonstream body read failed (record dropped):', e instanceof Error ? e.message : e);
-    if (!res.headersSent) {
-      res.writeHead(502, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ error: 'upstream body read failed' }));
-    } else {
-      res.end();
+  // 客户端断开后不再替它读完上游（同 handleStream）。注意：body 被下面的
+  // getReader() 锁定后，对锁定的流调 body.cancel() 会**同步抛** TypeError
+  // （不是返回 rejected Promise，`.catch` 接不住，异常会在 close 监听器里
+  // 冒成未捕获异常），所以统一通过 reader.cancel() 取消。
+  let text = '';
+  const reader = upstreamRes.body?.getReader();
+  let clientGone = false;
+  if (reader) {
+    const onClientClose = () => {
+      if (res.writableEnded) return;
+      clientGone = true;
+      reader.cancel().catch(() => { /* 已结束的上游 */ });
+    };
+    res.on('close', onClientClose);
+    activeReaders.add(reader);
+    const decoder = new TextDecoder();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (shutdownCancelled.has(reader)) throw new Error('upstream read cancelled by shutdown');
+        if (done) break;
+        if (value) text += decoder.decode(value, { stream: true });
+      }
+      text += decoder.decode();
+    } catch (e) {
+      // Body read failed mid-stream（上游连接中断 / body 超时 / 解码错误 / shutdown 取消）：
+      // 墓碑推进到达序后照常回错——绝不让单个失败把 dispatcher 卡死在这个
+      // seq 上（所有协议共用一个 dispatcher，卡死 = 之后全部记录只进内存缓
+      // 冲、永不落盘，捕获侧静默全丢）。master 上此路径是直调 dispatchEmit
+      // 只丢自己一条；接线 ordered-dispatch 后必须有这条兜底。
+      if (wireDump && dumpId) wireDump.response(dumpId, upstreamRes.status, respContentType, '');
+      orderedDispatch.submit(arrivalSeq, null);
+      console.error('[proxy] nonstream body read failed (record dropped):', e instanceof Error ? e.message : e);
+      if (!res.headersSent && !res.destroyed && !clientGone) {
+        res.writeHead(502, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'upstream body read failed' }));
+      } else {
+        // 头已发出无法改状态码：销毁连接让客户端感知失败（同 handleStream）
+        res.destroy();
+      }
+      return;
+    } finally {
+      activeReaders.delete(reader);
+      res.off('close', onClientClose);
     }
-    return;
   }
-  dumpWireResponse(dumpId, upstreamRes.status, respContentType, text);
+  if (wireDump && dumpId) wireDump.response(dumpId, upstreamRes.status, respContentType, text);
 
   let reassembled: ReassembledResponse;
   try {
@@ -470,3 +570,8 @@ server.listen(PORT, '127.0.0.1', () => {
   console.log(`[cpx] listening on http://127.0.0.1:${port}`);
   if (process.send) process.send({ type: 'listening', port });
 });
+
+// SIGTERM / SIGINT：进行中的记录落盘后退出（见 shutdownProxy）。SIGKILL
+// 无法拦截，不在讨论范围。
+process.on('SIGTERM', shutdownProxy);
+process.on('SIGINT', shutdownProxy);

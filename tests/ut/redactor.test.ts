@@ -15,7 +15,7 @@ import { describe, it, expect } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { maskSecret, redactString, redactInPlace, redactRecord } from '../../src/redactor.ts';
+import { maskSecret, redactString, redactInPlace, redactRecord, isSensitiveKeyName } from '../../src/redactor.ts';
 import { emit as claudeEmit } from '../../src/claude-emitter.ts';
 import { sessionFilePath } from '../../src/writer.ts';
 import type { ProxyRecord } from '../../src/types.ts';
@@ -213,5 +213,44 @@ describe('redactRecord + 落盘数据流', () => {
     const before = JSON.stringify(rec);
     redactRecord(rec);
     expect(JSON.stringify(rec)).toBe(before);
+  });
+});
+
+describe('结构层键名后缀规则：「服务名 + 凭据类型」的自定义键', () => {
+  // 全等名单只覆盖标准键名；`"ANTHROPIC_AUTH_TOKEN": "…"` 这类环境变量形态的
+  // 键在 JSON 结构里曾漏掉——同样的文本出现在字符串里会被字符串层遮蔽，
+  // 放进结构里反而明文落盘。规则：归一后 ≥2 段且末段是凭据类型词。
+  const TOKEN = 'at-9fZQ7cLm2VbN4xR8pKd1YwEs5TgH';
+
+  it('isSensitiveKeyName：<SERVICE>_AUTH_TOKEN / <SERVICE>_SECRET / camelCase 变体命中', () => {
+    for (const k of ['ANTHROPIC_AUTH_TOKEN', 'MY_SERVICE_SECRET', 'anthropicAuthToken', 'openrouterKey', 'github-token', 'zhipu_api_key']) {
+      expect(isSensitiveKeyName(k), k).toBe(true);
+    }
+  });
+
+  it('isSensitiveKeyName：裸 key / token、计数类字段、以凭据词开头的普通字段不命中', () => {
+    for (const k of ['key', 'token', 'max_tokens', 'input_tokens', 'output_tokens', 'total_tokens', 'token_limit', 'secret_name', 'api', 'tokens']) {
+      expect(isSensitiveKeyName(k), k).toBe(false);
+    }
+  });
+
+  it('redactInPlace：结构里的自定义凭据键被打码，同体里的计数与普通字段原样', () => {
+    const body = {
+      ANTHROPIC_AUTH_TOKEN: TOKEN,
+      MY_SERVICE_SECRET: 'svc_4TqW8eRt2YuI6oPa3sDf7GhJ',
+      nested: [{ dashscopeApiKey: 'sk-d1e2f3a4b5c6d7e8f9g0h1i2j3k4' }],
+      max_tokens: 4096,
+      usage: { input_tokens: 10, output_tokens: 5 },
+      tool: { key: 'plain-cache-key-value', token: 'plain-token-field-value' },
+    };
+    redactInPlace(body);
+    const flat = JSON.stringify(body);
+    expect(flat).not.toContain(TOKEN);
+    expect(flat).not.toContain('svc_4TqW8eRt2YuI6oPa3sDf7GhJ');
+    expect(flat).not.toContain('sk-d1e2f3a4b5c6d7e8f9g0h1i2j3k4');
+    expect(body.ANTHROPIC_AUTH_TOKEN).toBe(maskSecret(TOKEN));
+    expect(body.max_tokens).toBe(4096);
+    expect(body.usage).toEqual({ input_tokens: 10, output_tokens: 5 });
+    expect(body.tool).toEqual({ key: 'plain-cache-key-value', token: 'plain-token-field-value' });
   });
 });

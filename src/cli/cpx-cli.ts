@@ -13,6 +13,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { sessionFilePath, sidsFilePath, resolveCapturePath, compressCaptureFile, readCaptureText, sessionMetaPath } from '../writer.ts';
+import { isSafeSid } from '../session-resolver';
 import { readEnvelopeWithLegacy } from '../envelope.ts';
 import { VERSION, VERSION_DISPLAY } from '../version.ts';
 import { redactString } from '../redactor.ts';
@@ -26,7 +27,7 @@ import { parseArgs, type AgentProfile } from './cpx-args';
 import { claudeConfigDir } from './agent-upstream';
 import { resolveProxyUpstreams, primaryUpstream, type ProxyUpstreams, type ClaudeAuthConfig } from './agent-upstream';
 import { ensureCompletionInstalled, runCompleteMain } from './cpx-complete';
-import { dropSessionScratch, sweepLeakedPlaceholders } from './cpx-scratch';
+import { sweepLeakedPlaceholders } from './cpx-scratch';
 import { findProxyProcs, dedupePairs, isOrphanedProc, type ProxyProc } from './proxy-procs';
 import { resolveInsightBase } from './insight-discovery';
 
@@ -95,8 +96,7 @@ cpx 保留参数（被 cpx 拦截消费，不透传 agent）：--agent 及若干
 在原有 claude / opencode 命令前加 cpx，其他使用完全无变化。捕获无需 insight：
 agent 退出后自动压缩归档；insight 在运行则自动导入并开浏览器，否则保留捕获
 （\`cpx list\` 查看，导入走 insight：Web UI「Import Session → JSONL」选
-\`~/.context-insight/proxy/\` 目录）。安装：./proxy/install.sh（独立）或根
-目录 ./start.sh（一体化，内部调用前者）。`;
+\`~/.context-insight/proxy/\` 目录）。安装：npm install -g context-cpx，或在本仓源码目录执行 ./install.sh。`;
 
 function log(msg: string): void { console.error(`[cpx-cli] ${msg}`); }
 
@@ -885,11 +885,7 @@ async function main(): Promise<void> {
   // inherits the stdout pipe fd, keeping cpx's event loop from exiting (the
   // "no capture file produced — nothing to import" hang) and accumulating as
   // orphan proxy processes.
-  // SIGINT path: SIGTERM the group first, wait ~1s for the proxy's
-  // handleStream client-disconnect catch to flush the in-flight record to
-  // disk (emit runs even on partial stream), THEN SIGKILL stragglers. Direct
-  // SIGKILL on Ctrl+C would lose the in-flight record (stream not yet emitted).
-  const killProxyGroup = (signal: 'SIGTERM' | 'SIGKILL' = 'SIGKILL') => {
+  const killProxyGroup = (signal: 'SIGTERM' | 'SIGKILL') => {
     const pid = sessionProxy.child.pid;
     if (pid) { try { process.kill(-pid, signal); } catch { /* group gone */ } }
     if (signal === 'SIGKILL') {
@@ -897,42 +893,91 @@ async function main(): Promise<void> {
       try { sessionProxy.child.stderr?.destroy(); } catch { /* */ }
     }
   };
-  const cleanup = () => {
-    killProxyGroup('SIGTERM');
-    // grace period: let the proxy flush in-flight stream (client disconnect
-    // → catch → emit partial record). ~800ms covers a disk write + stream end.
-    try { killProxyGroupSync(800); } catch { /* */ }
-  };
-  function killProxyGroupSync(graceMs: number) {
-    const pid = sessionProxy.child.pid;
-    if (!pid) return;
-    const deadline = Date.now() + graceMs;
-    while (Date.now() < deadline) {
-      // busy-wait is fine — sub-second, and we're exiting anyway
+  // 停代理的唯一出口：SIGTERM → 等代理把进行中的记录写盘并自行退出（代理
+  // 侧 SIGTERM 处理见 server.ts shutdownProxy）→ 超过宽限期才 SIGKILL 兜底。
+  // 此前信号路径是「SIGTERM 后忙等 800ms 再 SIGKILL」，而代理根本没有信号
+  // 处理——等待期间记录早已随进程一起没了。
+  const PROXY_STOP_GRACE_MS = 6_000;
+  const stopProxy = async (): Promise<void> => {
+    const child = sessionProxy.child;
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
+      killProxyGroup('SIGTERM');
+      const timer = setTimeout(() => killProxyGroup('SIGKILL'), PROXY_STOP_GRACE_MS);
+      await Promise.race([exited, new Promise<void>((r) => setTimeout(r, PROXY_STOP_GRACE_MS + 500))]);
+      clearTimeout(timer);
     }
-    try { process.kill(-pid, 'SIGKILL'); } catch { /* */ }
-    try { sessionProxy.child.stdout?.destroy(); } catch { /* */ }
-    try { sessionProxy.child.stderr?.destroy(); } catch { /* */ }
+    killProxyGroup('SIGKILL'); // 已退出则是 no-op；仍在则兜底
+  };
+
+  // ── 信号：cpx 的退出跟随 agent ──────────────────────────────────────
+  // Ctrl+C（终端向前台进程组发 SIGINT）同时到达 cpx 与 agent（代理 detached，
+  // 不在该组内）。agent 没有 SIGINT 处理时立即死亡 → 走正常收尾；agent 自己
+  // 捕获了 SIGINT 还活着（claude / opencode 等 TUI 用它打断当前轮次）时，
+  // 代理必须继续在——它是 agent 的模型入口，停掉等于让 agent 后面的请求
+  // 打到已死端口。所以第一拍信号只记下「被中断」，不停任何东西，等 agent
+  // 退出后走完整收尾（停代理 → 压缩 → 打标 → 导入）。要立刻结束整个栈
+  // （例如从另一个终端 `kill <cpx pid>`，agent 并未收到信号）就再发一次：
+  // 第二拍结束 agent 再收尾。
+  // npm 启动器（bin/cpx.mjs）会把收到的信号转发给本进程，终端群发的那一拍
+  // 本进程会收到两次——间隔极短，按重复丢弃，避免把 TUI 的一次 Ctrl+C 误判
+  // 成「再发一次」。
+  const SIGNAL_DUPLICATE_WINDOW_MS = 1_000;
+  let agentChild: ChildProcess | null = null;
+  let agentExited = false;
+  let interruptedBy: NodeJS.Signals | null = null;
+  let lastSignalAt = 0;
+  // agent 已退出、收尾进行中收到信号：跳过导入（可能要等 insight 120s），
+  // 捕获已完成压缩、留在盘上
+  let skipImport = false;
+  let terminateWhenSpawned = false;
+  const terminateAgent = (): void => {
+    if (agentExited) return;
+    if (!agentChild) { terminateWhenSpawned = true; return; }
+    const pid = agentChild.pid;
+    if (!pid) return;
+    try { process.kill(pid, 'SIGTERM'); } catch { /* already gone */ return; }
+    setTimeout(() => { if (!agentExited) { try { process.kill(pid, 'SIGKILL'); } catch { /* */ } } }, 1500).unref();
+  };
+  const signalExitCode = (sig: NodeJS.Signals): number => 128 + (os.constants.signals[sig] ?? 0);
+  const onSignal = (sig: NodeJS.Signals): void => {
+    const now = Date.now();
+    if (now - lastSignalAt < SIGNAL_DUPLICATE_WINDOW_MS) return;
+    lastSignalAt = now;
+    if (agentExited) {
+      skipImport = true;
+      log(`${sig}：agent 已退出、收尾进行中——跳过导入，捕获保留在盘上`);
+      return;
+    }
+    if (!interruptedBy) {
+      interruptedBy = sig;
+      log(`${sig}：等待 agent 退出后走完整收尾（停代理 → 压缩 → 导入）。agent 自行处理了 ${sig} 时 cpx 继续捕获；再发一次 ${sig} 将结束 agent`);
+      return;
+    }
+    log(`${sig}（第二次）：结束 agent 后收尾`);
+    terminateAgent();
+  };
+  for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
+    process.on(sig, () => {
+      if (sig === 'SIGHUP' && !interruptedBy) {
+        // 挂断 = 终端/ssh 断开（内核发给前台进程组，agent 也一并收到）：
+        // 与 SIGINT 同一种「等 agent」语义。此前无 handler → Node 默认裸死，
+        // 零清理（实测 ssh 掉线杀 cpx，孤儿 claude 后续退出无人收尾）。
+        // agent 随挂断而死 → 立即完整收尾；agent 扛过挂断（claude bg-pty-host，
+        // 断线可重连）→ cpx 同步存活陪跑，agent 最终退出时仍走完整收尾。
+        log('SIGHUP（终端/ssh 挂断）—— 存活等待 agent 退出后走完整收尾（压缩→导入）');
+        interruptedBy = sig;
+        return;
+      }
+      onSignal(sig);
+    });
   }
-  process.on('SIGINT', () => { cleanup(); dropSessionScratch(PROXY_DIR, sid); process.exit(130); });
-  process.on('SIGTERM', () => { cleanup(); dropSessionScratch(PROXY_DIR, sid); process.exit(143); });
   // 挂断后 stdout/stderr 指向已死 pty：后续任何日志写入收到 EIO —— 与 EPIPE
   // 不同，Node 对 stdout 的 EIO 默认不忽略，会以 uncaught error 崩掉孤儿态收尾
   // 流程（真实 pty 挂断复测发现：SIGHUP handler 自己的 log() 就足以触发）。
   // 装 noop error 监听吞掉，保证压缩→导入全程不被日志写崩。
   process.stdout?.on?.('error', () => {});
   process.stderr?.on?.('error', () => {});
-  // SIGHUP = 终端/ssh 挂断（内核发给前台进程组，agent 也一并收到）。此前无
-  // handler → Node 默认裸死，零清理：捕获留明文、.sids/占位残留、永不压缩
-  // （实测 ses 9fd46cc3：ssh 掉线杀 cpx，孤儿 claude 后续退出无人收尾）。
-  // 修复：handler 只"不死"——main() 本就在 await agent 退出，挂断后：
-  //   - agent 随挂断而死 → child.on('exit') 立即触发 → 完整收尾（压缩→导入）
-  //   - agent 扛过挂断（claude bg-pty-host，断线可重连）→ cpx 同步存活陪跑，
-  //     会话继续捕获，agent 最终退出时（哪怕数小时后）仍走完整收尾——
-  //     不主动杀 agent，保住断线重连工作流。
-  process.on('SIGHUP', () => {
-    log('SIGHUP（终端/ssh 挂断）—— 存活等待 agent 退出后走完整收尾（压缩→导入）');
-  });
   process.on('exit', () => { try { killProxyGroup('SIGKILL'); } catch { /* */ } });
 
   log(`session: ${sid}`);
@@ -989,18 +1034,34 @@ async function main(): Promise<void> {
     // localhost 就把本地跳也丢给梯子。合并而非覆盖用户已有的 NO_PROXY。
     env: { ...process.env, NO_PROXY: noProxy, no_proxy: noProxy, ...env, CPX_SESSION_ID: sid },
   });
+  agentChild = child;
+  if (terminateWhenSpawned) terminateAgent();
 
   let agentExitCode = 1;
   await new Promise<void>((resolve) => {
     child.once('exit', (code, signal) => {
+      agentExited = true;
       const signalNumber = signal ? os.constants.signals[signal] : undefined;
       agentExitCode = code ?? (signalNumber ? 128 + signalNumber : 1);
       resolve();
     });
-    child.once('error', (e) => { log(`agent error: ${e.message}`); agentExitCode = 1; resolve(); });
+    child.once('error', (e) => { log(`agent error: ${e.message}`); agentExited = true; agentExitCode = 1; resolve(); });
   });
 
-  cleanup();
+  await finalizeSession(agentExitCode, { sid, jsonlPath, stopProxy, skipImport: () => skipImport, profile });
+}
+
+// ── 会话收尾（agent 退出后的唯一出口；被信号中断时同样走这里）──────────
+// 停代理（等它把进行中的记录写盘）→ 读运行清单 → 清占位与清单 → 7z 压缩
+// + meta 打 governed 标记 → insight 在运行则导入。退出码恒为 agent 的退出
+// 结果（普通退出码原样透传，信号终止映射 128 + signo），捕获压缩 / 导入
+// 成败不覆盖它。
+async function finalizeSession(
+  agentExitCode: number,
+  ctx: { sid: string; jsonlPath: string; stopProxy: () => Promise<void>; skipImport: () => boolean; profile: AgentProfile },
+): Promise<never> {
+  const { sid, jsonlPath, stopProxy, profile } = ctx;
+  await stopProxy();
 
   // The proxy routes each record by claude's REAL session id (request header),
   // which differs from cpx's pinned sid — and /resume can switch ids mid-run,
@@ -1015,6 +1076,10 @@ async function main(): Promise<void> {
     for (const s of fs.readFileSync(sidsFile, 'utf-8').split('\n').map(x => x.trim()).filter(Boolean)) {
       if (seen.has(s)) continue;
       seen.add(s);
+      // 单条坏值只跳过它自己（writer 的路径 helper 对不合法标识会抛错；放在
+      // 循环外层 catch 里会让一条坏行把整个清单吞掉 → 本次运行全部捕获被
+      // 当成「没产出」）
+      if (!isSafeSid(s)) { log(`忽略运行清单里的非法会话标识: ${JSON.stringify(s).slice(0, 80)}`); continue; }
       const p = sessionFilePath(s);
       const rp = resolveCapturePath(p);
       if (fs.existsSync(rp) && fs.statSync(rp).size > 0) produced.push({ sid: s, file: p });
@@ -1077,8 +1142,8 @@ async function main(): Promise<void> {
 
   // Opportunistic import only: insight running → import + browser; otherwise
   // keep captures at rest and point at insight's own import UI (never start
-  // insight here).
-  const importLive = await insightUp();
+  // insight here). 收尾期间又被信号打断（skipImport）同样只留在盘上。
+  const importLive = !ctx.skipImport() && await insightUp();
   if (!importLive) {
     log(`insight not running — ${produced.length} capture(s) kept at ${PROXY_DIR}; import later via insight Web UI「Import Session → JSONL」（cpx-<sid>.jsonl.7z 可直接选，cpx- 前缀与 .7z/.gz 自动处理）or \`cpx list\` to browse`);
   }

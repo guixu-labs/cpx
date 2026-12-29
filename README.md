@@ -116,7 +116,7 @@ cpx status                                   # proxy 进程状态 + 最近捕获
 
 **第四步：进入分析**
 
-- **insight 在运行**：agent 退出时自动导入（POST `/api/ingest/import-file`）并打开浏览器，直达 `http://localhost:21025/session/<sid>` 的 10 tab 分析面（轮次 / 上下文构成 / token / 延迟 / 子代理 / Full Context）
+- **insight 在运行**：agent 退出时自动导入（POST `/api/ingest/import-file`）并打开浏览器，直达 `http://localhost:21025/run/solo:<sid>` 的 10 tab 分析面（轮次 / 上下文构成 / token / 延迟 / 子代理 / Full Context）
 - **insight 未运行**：捕获保留在 `~/.context-insight/proxy/`，之后在 insight Web UI「Import Session → JSONL」选该目录（支持扫描）或单选某个文件导入；`cpx list` 可随时浏览清单
 
 **常用进阶**
@@ -154,7 +154,7 @@ cpx 对 agent 完全透明：转发请求与上游响应逐字节透传、密钥
 
 ```
 ~/.context-insight/proxy/
-├── cpx-<sid>.jsonl(.gz)      verbatim 主捕获（单一事实源；sid = agent 真实 session id）—— insight 直接导入这个
+├── cpx-<sid>.jsonl.7z       verbatim 主捕获（单一事实源；sid = agent 真实 session id；会话进行中为明文 .jsonl，退出时压成 .jsonl.7z）—— insight 直接导入这个
 ├── cpx-<sid>.meta.json       会话级声明（cc-session-meta：framework/protocol/version）
 └── <sid>/subagents/          子代理 verbatim 捕获 + meta.json（toolUseId 桥接）
 ```
@@ -190,7 +190,7 @@ API key / 凭据永不落盘。headers 本就不落盘；清洗的是**内容级
 ## 仓结构
 
 ```
-├── cpx-cli                  # PATH wrapper（自解析位置，优先本仓 node_modules/.bin/tsx）
+├── cpx-cli                  # PATH wrapper（自解析位置，用本仓 node_modules/.bin/tsx，缺失时回退 npx）
 ├── bin/cpx.mjs              # npm bin 启动器（node --import tsx 起 TS 源码）
 ├── install.sh               # 独立安装器
 ├── scripts/
@@ -206,7 +206,7 @@ API key / 凭据永不落盘。headers 本就不落盘；清洗的是**内容级
 │   ├── claude-emitter.ts    # anthropic wire → 扩展 claude-format
 │   ├── opencode-emitter.ts  # openai wire → 扩展 claude-format（含 cannbot 分流）
 │   ├── codex-emitter.ts     # responses wire → 扩展 claude-format
-│   ├── writer.ts            # 落盘 + gzip 生命周期 + meta
+│   ├── writer.ts            # 落盘 + 7z at rest 生命周期（resume 解压 / 退出压缩）+ meta
 │   ├── redactor.ts          # 密钥清洗
 │   ├── opencode-context-parser.ts # opencode system 三段解析（独立工具）
 │   ├── types.ts
