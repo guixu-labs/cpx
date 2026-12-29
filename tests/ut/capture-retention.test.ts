@@ -88,6 +88,12 @@ describe('选删规则', () => {
     expect(picked.map(p => p.entry.sid)).toEqual(['old-a', 'old-b', 'mid-c']);
   });
 
+  it('自动清理硬下限：olderThanDaysAsFloor 时 --max-size 补选不碰更近的会话', () => {
+    const picked = selectPrunable(all, { olderThanDays: 30, maxBytes: 250, importedOnly: false, olderThanDaysAsFloor: true }, NOW, 500, new Set());
+    // 下限只放行 old-a、old-b（>30 天）；mid-c、new-d 更近，容量仍不够也不删
+    expect(picked.map(p => p.entry.sid)).toEqual(['old-a', 'old-b']);
+  });
+
   it('--imported-only：只看导入过的会话', () => {
     expect(selectPrunable(all, { olderThanDays: 30, maxBytes: null, importedOnly: true }, NOW, 500, new Set()).map(p => p.entry.sid)).toEqual(['old-a']);
     expect(selectPrunable(all, { olderThanDays: null, maxBytes: 1, importedOnly: true }, NOW, 500, new Set()).map(p => p.entry.sid)).toEqual(['old-a']);

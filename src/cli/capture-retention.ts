@@ -45,6 +45,8 @@ export interface RetentionPolicy {
   maxBytes: number | null;
   /** 只删已经导入 insight 的会话 */
   importedOnly: boolean;
+  /** 自动清理专用：olderThanDays 是硬下限，--max-size 补选也只从超过天数的会话里挑；手动 prune 不设，保持并集语义 */
+  olderThanDaysAsFloor?: boolean;
 }
 
 export const DEFAULT_KEEP_DAYS = 7;
@@ -144,7 +146,11 @@ export function selectPrunable(all: PrunableEntry[], policy: RetentionPolicy, no
     let remaining = totalBytes;
     // 已经由天数规则选中的先算作腾出的空间，再从最旧的开始补
     for (const p of all) if (picked.has(p.entry.sid)) remaining -= p.bytes;
-    for (const p of [...candidates].sort((a, b) => a.entry.mt - b.entry.mt)) {
+    // 自动清理时 olderThanDays 是硬下限，补选也只能从超过天数的会话里挑；手动 prune 从全部可删会话里补
+    const pool = policy.olderThanDaysAsFloor && policy.olderThanDays != null
+      ? candidates.filter(p => byAge.has(p.entry.sid))
+      : candidates;
+    for (const p of [...pool].sort((a, b) => a.entry.mt - b.entry.mt)) {
       if (remaining <= policy.maxBytes) break;
       if (picked.has(p.entry.sid)) continue;
       picked.add(p.entry.sid);

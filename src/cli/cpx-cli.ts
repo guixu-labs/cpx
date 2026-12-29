@@ -759,7 +759,7 @@ function enforceCaptureLimit(): void {
   if (cfg.maxCaptureBytes == null) return;
   const total = captureDirBytes(PROXY_DIR);
   if (total <= cfg.maxCaptureBytes) return;
-  const policy = { olderThanDays: cfg.keepDays, maxBytes: cfg.maxCaptureBytes, importedOnly: false };
+  const policy = { olderThanDays: cfg.keepDays, maxBytes: cfg.maxCaptureBytes, importedOnly: false, olderThanDaysAsFloor: true };
   const picked = selectPrunable(withDiskUsage(scanCaptureEntries(), PROXY_DIR), policy, Date.now(), total, liveCaptureSids());
   if (picked.length === 0) {
     log(`抓取目录占用 ${fmtSize(total)} 超过上限 ${fmtSize(cfg.maxCaptureBytes)}，但没有超过 ${cfg.keepDays} 天的可清理会话（cpx status 查看占用）`);
