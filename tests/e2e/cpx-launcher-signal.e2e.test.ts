@@ -173,4 +173,73 @@ setInterval(() => {}, 1000);
     expect(r.output, `wrapper output:\n${r.output}`).toContain(`(${copy})`);
     expect(r.output, `wrapper output:\n${r.output}`).not.toContain(`(${REPO_ROOT})`); // 报的是副本，不是本仓
   }, 60_000);
+
+  it('④ 一拍 SIGHUP 两份（内核群发 + 启动器转发）去重：agent 存活陪跑，不被误判为第二拍', async () => {
+    // 挂断时内核给整个前台进程组一份，启动器又会 child.kill('SIGHUP') 转发一份——
+    // cpx-cli 同拍收到两份 SIGHUP，第二份必须被去重窗口丢弃，不得误判成「再发一次」
+    const agent = rawAgent(sandbox, 'fake-launcher-hup', `
+setInterval(() => {}, 1000);
+`);
+    const p = patterns(agent.path);
+    const run = startLauncher(agent.path);
+    try {
+      const deadline = Date.now() + 20_000;
+      while (!alive(p.cli) || !alive(p.agent)) {
+        if (run.child.exitCode !== null) throw new Error(`启动器提前退出（code=${run.child.exitCode}）`);
+        if (Date.now() > deadline) throw new Error('cpx-cli / agent 20s 内未起来');
+        await sleep(100);
+      }
+
+      run.child.kill('SIGHUP');
+      await sleep(150);
+      run.child.kill('SIGHUP');
+      await sleep(500);
+      expect(run.child.exitCode, '一拍 SIGHUP 后启动器必须留下等 cpx-cli').toBeNull();
+      expect(alive(p.cli), 'cpx-cli 必须还在').toBe(true);
+      expect(alive(p.agent), '去重应把同拍第二份 SIGHUP 当重复，不得 terminate agent').toBe(true);
+    } finally {
+      try { run.child.kill('SIGKILL'); } catch { /* gone */ }
+      spawnSync('pkill', ['-9', '-f', p.agent]);
+    }
+  }, 120_000);
+
+  it('⑤ SIGQUIT（kill -QUIT / Ctrl+\\）不再裸死：启动器转发、cpx-cli 注册 handler，两拍结束 agent 并完整收尾', async () => {
+    // SIGQUIT 此前在 cpx-cli 无 handler：Node 默认动作直接终止（exit 131、exit 事件
+    // 不触发）→ 代理/agent 孤儿、压缩导入全丢。修复后与 SIGTERM 同样「第一拍等待、
+    // 第二拍结束 agent」。
+    const agent = rawAgent(sandbox, 'fake-launcher-quit', `
+setInterval(() => {}, 1000);
+`);
+    const p = patterns(agent.path);
+    const run = startLauncher(agent.path);
+    try {
+      const deadline = Date.now() + 20_000;
+      while (!alive(p.cli) || !alive(p.agent)) {
+        if (run.child.exitCode !== null) throw new Error(`启动器提前退出（code=${run.child.exitCode}）`);
+        if (Date.now() > deadline) throw new Error('cpx-cli / agent 20s 内未起来');
+        await sleep(100);
+      }
+
+      const firstAt = Date.now();
+      run.child.kill('SIGQUIT');
+      await sleep(500);
+      expect(run.child.exitCode, '第一拍 SIGQUIT 后启动器必须留下（cpx-cli 不得裸死）').toBeNull();
+      expect(alive(p.cli), 'cpx-cli 不得裸死').toBe(true);
+      expect(alive(p.agent), '第一拍 SIGQUIT 不得结束 agent').toBe(true);
+
+      await sleep(Math.max(0, 1100 - (Date.now() - firstAt)));
+      run.child.kill('SIGQUIT');
+      const done = await run.done;
+      expect(done.output, `launcher output:\n${done.output}`).toContain('第二次');
+      expect(done.code, `launcher output:\n${done.output}`).toBe(128 + 15);
+      expect(Date.now() - firstAt).toBeLessThan(10_000);
+
+      await sleep(300);
+      expect(alive(p.agent), 'agent 必须随收尾结束').toBe(false);
+      expect(alive(p.cli), 'cpx-cli 必须随收尾退出').toBe(false);
+    } finally {
+      try { run.child.kill('SIGKILL'); } catch { /* gone */ }
+      spawnSync('pkill', ['-9', '-f', p.agent]);
+    }
+  }, 120_000);
 });

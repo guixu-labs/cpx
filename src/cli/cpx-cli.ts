@@ -951,26 +951,28 @@ async function main(): Promise<void> {
     }
     if (!interruptedBy) {
       interruptedBy = sig;
-      log(`${sig}：等待 agent 退出后走完整收尾（停代理 → 压缩 → 导入）。agent 自行处理了 ${sig} 时 cpx 继续捕获；再发一次 ${sig} 将结束 agent`);
-      return;
-    }
-    log(`${sig}（第二次）：结束 agent 后收尾`);
-    terminateAgent();
-  };
-  for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
-    process.on(sig, () => {
-      if (sig === 'SIGHUP' && !interruptedBy) {
+      if (sig === 'SIGHUP') {
         // 挂断 = 终端/ssh 断开（内核发给前台进程组，agent 也一并收到）：
         // 与 SIGINT 同一种「等 agent」语义。此前无 handler → Node 默认裸死，
         // 零清理（实测 ssh 掉线杀 cpx，孤儿 claude 后续退出无人收尾）。
         // agent 随挂断而死 → 立即完整收尾；agent 扛过挂断（claude bg-pty-host，
         // 断线可重连）→ cpx 同步存活陪跑，agent 最终退出时仍走完整收尾。
         log('SIGHUP（终端/ssh 挂断）—— 存活等待 agent 退出后走完整收尾（压缩→导入）');
-        interruptedBy = sig;
-        return;
+      } else {
+        log(`${sig}：等待 agent 退出后走完整收尾（停代理 → 压缩 → 导入）。agent 自行处理了 ${sig} 时 cpx 继续捕获；再发一次 ${sig} 将结束 agent`);
       }
-      onSignal(sig);
-    });
+      return;
+    }
+    log(`${sig}（第二次）：结束 agent 后收尾`);
+    terminateAgent();
+  };
+  // SIGQUIT（Ctrl+\ / kill -QUIT）此前漏注册：Node 对 SIGQUIT 无默认 handler，
+  // OS 默认动作直接终止（exit 131，process.on('exit') 不触发），会像旧 SIGHUP
+  // 一样裸死——代理/agent 孤儿、压缩导入全丢。与 SIGINT/SIGTERM/SIGHUP 同样
+  // 纳入「第一拍等待 agent、第二拍结束 agent」的去重语义（bin/cpx.mjs 本就
+  // 转发 SIGQUIT，这里补上对等的 handler）。
+  for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT'] as const) {
+    process.on(sig, () => onSignal(sig));
   }
   // 挂断后 stdout/stderr 指向已死 pty：后续任何日志写入收到 EIO —— 与 EPIPE
   // 不同，Node 对 stdout 的 EIO 默认不忽略，会以 uncaught error 崩掉孤儿态收尾
