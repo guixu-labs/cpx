@@ -165,14 +165,13 @@ describe('proxy/install.sh standalone installer', () => {
 });
 
 describe('proxy/install.sh automatic bindir (no CPX_BINDIR)', () => {
-  // 自动模式的候选顺序以 /usr/local/bin 打头：它可写（root / 特殊权限）时用例
-  // 会真往系统目录里装——这种情况跳过，不拿开发机做实验。
+  // 自动模式的候选顺序以 /usr/local/bin 打头：它可写（root / 特殊权限，以及 GitHub 的
+  // runner）时用例会真往系统目录里装——这种情况整条跳过，不拿运行它的机器做实验。
   const systemBinUsable = (() => {
     try { return fs.existsSync('/usr/local/bin') && fs.accessSync('/usr/local/bin', fs.constants.W_OK) === undefined; } catch { return false; }
   })();
 
-  it('skips a candidate dir whose cpx belongs to someone else and installs to the next one', function () {
-    if (systemBinUsable) this.skip();
+  it.skipIf(systemBinUsable)('skips a candidate dir whose cpx belongs to someone else and installs to the next one', () => {
     const h = fs.mkdtempSync(path.join(os.tmpdir(), 'cpx-install-auto-home-'));
     try {
       const localBin = path.join(h, '.local', 'bin');
@@ -191,8 +190,7 @@ describe('proxy/install.sh automatic bindir (no CPX_BINDIR)', () => {
     }
   }, 90_000);
 
-  it('exits 1 (and overwrites nothing) when every candidate is taken by a foreign cpx', function () {
-    if (systemBinUsable) this.skip();
+  it.skipIf(systemBinUsable)('exits 1 (and overwrites nothing) when every candidate is taken by a foreign cpx', () => {
     const h = fs.mkdtempSync(path.join(os.tmpdir(), 'cpx-install-auto-home-'));
     try {
       const localBin = path.join(h, '.local', 'bin');
