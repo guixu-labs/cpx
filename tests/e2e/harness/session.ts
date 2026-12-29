@@ -122,6 +122,8 @@ export interface ProxyHandle {
   port: number;
   /** 杀进程组（SIGTERM 到负 pid——npx→tsx→node 孙进程同归）。 */
   kill(): void;
+  /** 代理进程退出（退出码 / 信号）——停机时序类用例的观测面。 */
+  exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
 }
 
 /** 直起会话代理（proxy 层 IT 用——不经 cpx-cli，被测物是 server.ts 本身；
@@ -143,13 +145,16 @@ export function spawnProxy(
       }),
     });
     let port = 0;
+    const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+      child.on('exit', (code, signal) => resolve({ code, signal }));
+    });
     const timer = setTimeout(() => reject(new Error('proxy did not report port within 30s')), 30_000);
     const onData = (d: Buffer): void => {
       const m = d.toString().match(/http:\/\/127\.0\.0\.1:(\d+)/);
       if (m && !port) {
         port = parseInt(m[1], 10);
         clearTimeout(timer);
-        resolve({ url: `http://127.0.0.1:${port}`, port, kill: () => { try { child.kill('SIGTERM'); } catch { /* gone */ } } });
+        resolve({ url: `http://127.0.0.1:${port}`, port, exited, kill: () => { try { child.kill('SIGTERM'); } catch { /* gone */ } } });
       }
     };
     child.stdout!.on('data', onData);

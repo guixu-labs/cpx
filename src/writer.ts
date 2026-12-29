@@ -12,9 +12,12 @@ import os from 'node:os';
 import {
   compressCaptureFile as compressTo7z,
   decompressToPlain,
+  is7z,
+  isGz,
   readCaptureBuffer,
   readCaptureText as readArchivedText,
 } from './compression';
+import { isSafeSid } from './session-resolver';
 
 // 数据目录迁移：cannbot 时代（≤0.1.11）的 ~/.cannbot-insight 首启原子改名到
 // ~/.context-insight。仅当「旧在、新不在」时执行；显式 CONTEXT_PROXY_DIR
@@ -44,6 +47,23 @@ function dir(): string {
   return process.env.CONTEXT_PROXY_DIR ?? PROXY_DIR;
 }
 
+// 会话标识进文件路径的唯一校验点：所有拼路径的 helper（主文件 / meta /
+// 清单 / 子代理目录与文件）都先过这里。不合法的值（含 `/`、`..`、以 `.`
+// 开头等，见 session-resolver.isSafeSid）直接抛错，由调用方决定丢弃——
+// 绝不让 wire 上来的任意头值 / body 字段落到捕获目录之外。按类型区分只是
+// 为了让告警能指出是哪一个标识出了问题。
+export class UnsafeSessionIdError extends Error {
+  constructor(readonly kind: 'sid' | 'subId', readonly value: string) {
+    super(`unsafe ${kind} (not allowed in capture paths): ${JSON.stringify(value).slice(0, 80)}`);
+    this.name = 'UnsafeSessionIdError';
+  }
+}
+
+function safeSessionId(kind: 'sid' | 'subId', value: string): string {
+  if (!isSafeSid(value)) throw new UnsafeSessionIdError(kind, value);
+  return value;
+}
+
 // Top-level capture files carry a cpx- prefix: the stem is claude's REAL
 // session id (identical to claude's native jsonl filename), so the prefix
 // keeps proxy captures collision-free if the capture and native projects
@@ -51,7 +71,7 @@ function dir(): string {
 // session identity there is the unprefixed sid (import param / Session.taskId);
 // only proxy-side code goes through this helper.
 export function captureStem(sid: string): string {
-  return `cpx-${sid}`;
+  return `cpx-${safeSessionId('sid', sid)}`;
 }
 
 export function sessionFilePath(sid: string): string {
@@ -73,18 +93,20 @@ export function sidsFilePath(pinnedSid: string): string {
 }
 
 export function appendSid(pinnedSid: string, sid: string): void {
-  fs.appendFileSync(sidsFilePath(pinnedSid), sid + '\n');
+  // 清单里的值在收尾时会经 sessionFilePath 拼路径：不合法的值现在就不写
+  // （调用方 best-effort 吞掉），不让一条坏行在收尾时连累整个清单
+  fs.appendFileSync(sidsFilePath(pinnedSid), safeSessionId('sid', sid) + '\n');
 }
 
 // Subagent capture files live under <PROXY_DIR>/<sid>/subagents/<subId>.jsonl
 // (claude's convention, read by context-insight's listSubagentSessions).
 export function subagentFilePath(sid: string, subId: string): string {
-  return path.join(dir(), sid, 'subagents', `${subId}.jsonl`);
+  return path.join(dir(), safeSessionId('sid', sid), 'subagents', `${safeSessionId('subId', subId)}.jsonl`);
 }
 
 // 会话的子代理捕获目录（claude-linkage 扫描 meta / 子文件用）。
 export function subagentsDirPath(sid: string): string {
-  return path.join(dir(), sid, 'subagents');
+  return path.join(dir(), safeSessionId('sid', sid), 'subagents');
 }
 
 export function subagentMetaPath(sid: string, subId: string): string {
@@ -146,9 +168,32 @@ export function compressCaptureFile(p: string): string {
   return compressTo7z(resolved);
 }
 
-/** resume 准备：压缩态（.7z/.gz）→ 解压回明文 scratch（删压缩态，防双份数据分叉）。幂等。 */
+/** resume 准备：压缩态（.7z/.gz）→ 解压回明文 scratch（删压缩态，防双份数据分叉）。幂等。
+ *  压缩档损坏（截断 / 位翻转 / 非本工具产出）时解压必抛——此前异常一路抛到
+ *  appendClaudeLine 的调用方（emitter → ordered-dispatch 吞掉并丢弃该条记录），
+ *  之后每条记录都重复失败，这次运行的全部记录静默丢失。现在把损坏文件
+ *  改名隔离（保留现场，文件名带 .corrupt-<时间戳>），从空文件继续写，并
+ *  显式告警；隔离件不匹配 cpx list 的 <stem>.jsonl(.7z|.gz) 形态，不会被当成
+ *  会话列出来。 */
 export function ensureWritableCapture(p: string): string {
-  return decompressToPlain(resolveCapturePath(p));
+  const resolved = resolveCapturePath(p);
+  if (!is7z(resolved) && !isGz(resolved)) return resolved;
+  try {
+    return decompressToPlain(resolved);
+  } catch (err) {
+    const plain = resolved.replace(/\.(7z|gz)$/, '');
+    const quarantine = `${resolved}.corrupt-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+    let kept = quarantine;
+    try {
+      fs.renameSync(resolved, quarantine);
+    } catch (renameErr) {
+      // 改名都失败（只读目录等）：保留原件，告警里如实说明；本次仍从空文件写
+      kept = resolved;
+      console.error(`[cpx] 压缩档损坏且无法改名隔离 ${resolved}: ${String((renameErr as Error).message ?? renameErr)}`);
+    }
+    console.error(`[cpx] 压缩档损坏，已隔离到 ${kept}（历史记录请从该文件人工恢复）；本次运行从空文件继续写。解压错误: ${String((err as Error).message ?? err)}`);
+    return plain;
+  }
 }
 
 // Buffer 逐行遍历（按 \n 字节定位切片、逐行 toString）：避免整段 Buffer

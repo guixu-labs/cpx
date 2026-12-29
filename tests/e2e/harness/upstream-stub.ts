@@ -33,13 +33,22 @@ export type UpstreamScript =
   /** 裸应答（全控制：状态行 + 头 + 原样体——无效 gzip 等畸形上游形态）。 */
   | { kind: 'raw'; status: number; headers: Record<string, string>; body: string | Buffer; delayMs?: number }
   /** 拖延（nonstream-stall 类用例）：挂住连接不回。 */
-  | { kind: 'stall'; ms?: number };
+  | { kind: 'stall'; ms?: number }
+  /** 分块流式：chunks 逐块写出，块间间隔 chunkDelayMs（进行中记录 / 优雅停机
+   *  类用例——响应「正在进行」是可观测、可持续一段时间的状态）。 */
+  | { kind: 'chunks'; chunks: string[]; chunkDelayMs?: number }
+  /** 中途断流：先按 chunks/chunkDelayMs 写出已发出的块，随后销毁连接——模拟
+   *  上游连接重置 / 中途断开（此前代理把截断流当正常 200 收尾，agent 无感）。 */
+  | { kind: 'abort'; chunks: string[]; chunkDelayMs?: number };
 
 export interface UpstreamStub {
   /** 桩根地址（CONTEXT_PROXY_*_UPSTREAM 指这里）。 */
   url: string;
   /** 全量请求台账（透传对账事实源）。 */
   requests: RecordedRequest[];
+  /** 下游（代理）在响应写完之前断开的请求路径——「客户端一断，代理不再
+   *  替它读完上游」的观测面。 */
+  cancelled: string[];
   /** 按 path 后缀配剧本（如 '/v1/messages'）；未配路由走 default 剧本。 */
   script(pathSuffix: string, script: UpstreamScript): void;
   /** 按 path 后缀配剧本队列：每次命中消费一个（FIFO），队空回落 fallback——
@@ -58,6 +67,7 @@ export function sseBody(events: unknown[], opts: { openAIDone?: boolean } = {}):
 
 export async function startUpstreamStub(): Promise<UpstreamStub> {
   const requests: RecordedRequest[] = [];
+  const cancelled: string[] = [];
   const scripts = new Map<string, UpstreamScript[]>();
   let fallbackScript: UpstreamScript | null = null;
 
@@ -92,6 +102,37 @@ export async function startUpstreamStub(): Promise<UpstreamStub> {
           res.on('close', () => clearTimeout(t));
           return;
         }
+        if (sc.kind === 'chunks' || sc.kind === 'abort') {
+          // 分块流：响应保持打开逐块写。下游在写完之前断开 → 记入 cancelled
+          // 台账并停止后续块（真实上游不会对着死连接继续吐 token）
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          let i = 0;
+          let finished = false;
+          let timer: NodeJS.Timeout | null = null;
+          const next = () => {
+            if (res.destroyed || res.writableEnded) return;
+            if (i >= sc.chunks.length) {
+              finished = true;
+              res.end();
+              return;
+            }
+            res.write(sc.chunks[i++]);
+            timer = setTimeout(next, sc.chunkDelayMs ?? 100);
+          };
+          res.on('close', () => {
+            if (timer) clearTimeout(timer);
+            if (!finished) cancelled.push(url);
+          });
+          next();
+          if (sc.kind === 'abort') {
+            // 最后一块写出后、下一拍 next() 正常收尾之前断开：已发出的块都已
+            // 写出，但流没有 message_stop / [DONE] 的正常收尾
+            const d = sc.chunkDelayMs ?? 100;
+            const abortAt = (sc.chunks.length - 1) * d + Math.max(10, Math.floor(d / 2));
+            setTimeout(() => { if (!res.destroyed) res.destroy(); }, abortAt);
+          }
+          return;
+        }
         if (sc.kind === 'sse') {
           res.writeHead(200, { 'content-type': 'text/event-stream' });
           res.end(sc.text);
@@ -118,6 +159,7 @@ export async function startUpstreamStub(): Promise<UpstreamStub> {
   return {
     url: `http://127.0.0.1:${port}`,
     requests,
+    cancelled,
     script: (suffix, s) => { scripts.set(suffix, [s]); },
     scriptQueue: (suffix, list) => { scripts.set(suffix, [...list]); },
     fallback: (s) => { fallbackScript = s; },

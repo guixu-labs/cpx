@@ -37,8 +37,26 @@ const SENSITIVE_KEYS = new Set([
   'password', 'passwd',
 ]);
 
+// 键名后缀规则（结构层第二识别）：全等表只覆盖了少数厂家 / 标准键名，
+// `"ANTHROPIC_AUTH_TOKEN"`、`"MY_SERVICE_SECRET"` 这类「服务名 + 凭据类型」
+// 的自定义键没有命中——同样的内容以文本形式出现会被字符串层遮蔽，放进
+// JSON 结构里反而漏掉。规则：键名归一（camelCase → snake，`-`/`_` 视为分隔）
+// 后按分隔切成段，**至少两段且末段**是 token / secret / password / passwd /
+// apikey / key 之一才算敏感。要求「末段」是为了不误伤 `max_tokens`、
+// `input_tokens`（复数不是凭据）、`token_limit`、`secret_name` 这类普通字段；
+// 要求「至少两段」与上面「刻意不含裸 key / token」的决定一致（tool 入参里
+// 大量合法的裸 key / token 字段）。
+const SENSITIVE_KEY_SUFFIXES = new Set(['token', 'secret', 'password', 'passwd', 'apikey', 'key']);
+
 function isSensitiveKey(key: string): boolean {
-  return SENSITIVE_KEYS.has(key.toLowerCase());
+  const lower = key.toLowerCase();
+  if (SENSITIVE_KEYS.has(lower)) return true;
+  const segments = key
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .toLowerCase()
+    .split(/[_-]+/)
+    .filter(Boolean);
+  return segments.length >= 2 && SENSITIVE_KEY_SUFFIXES.has(segments[segments.length - 1]!);
 }
 
 // authorization 值形如 "Bearer <cred>"：保留 scheme 只打码凭据部分。

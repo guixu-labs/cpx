@@ -85,10 +85,19 @@ harness/
 
 **韧性与边界**
 - `cpx-resilience.e2e.test.ts` — 上游 5xx 透传零吞、SIGINT 收尾（130 +
-  dropSessionScratch + `cpx status` 活/死观测）、1MB 大体量双向保真、gzip
+  共用收尾 finalizeSession + `cpx status` 活/死观测）、1MB 大体量双向保真、gzip
   请求体（转发字节不动 + 捕获透明解压，两半各证一半）、并发到达序
   （落盘序=到达序≠完成序——ordered-dispatch 核心承诺）、陈旧占位启动清扫
   （0 字节 + 无伴生 meta 才算占位；带 meta 的是真实会话产物，绝不误删）
+- `cpx-signal-follow.e2e.test.ts` — 信号语义（cpx 的退出跟随 agent）：TUI 型
+  agent 扛过第一拍 SIGINT 后流量继续捕获；第二拍结束 agent 再走完整收尾；
+  SIGTERM 时进行中的流式记录先落盘再停代理
+- `cpx-proxy-stream-lifecycle.e2e.test.ts` — 代理直起层的流生命周期：上游
+  中途断流 → 客户端收到连接错误（非截断的 200）且部分记录落盘；客户端断开
+  → 代理取消上游读取（不替死连接读完 token）；SIGTERM 宽限到期取消读取、
+  进行中记录按已收部分落盘后退出
+- `cpx-unsafe-session-id.e2e.test.ts` — `x-parent-session-id: ../evil` 之类的
+  越界会话标识：不写子代理目录、不落到捕获目录之外，记录退回主会话文件
 
 **注入与解析契约**
 - `cpx-upstream-resolution.e2e.test.ts` — 全框架上游解析镜像契约（13 用例）
@@ -104,6 +113,13 @@ harness/
 
 **基础设施层**
 - `cpx-hoist-tsx.e2e.test.ts` — npm 安装 hoist 布局的 tsx 启动链
+- `cpx-launcher-signal.e2e.test.ts` — npm 启动器 bin/cpx.mjs 的信号转发（启动器
+  收到 SIGTERM 转发给 cpx-cli 并留下等它：一拍不打扰 agent、整条链随 agent 退出
+  收尾且退出码透传；两拍结束 agent、退出码 143；进程链无孤儿）与含空格的仓路径
+  （wrapper 变量全加引号，`<含 空格>/cpx-cli --version` 报出副本路径）
+- `cpx-opencode-resume.e2e.test.ts` — opencode `--continue` 续抓：同一
+  x-session-id 的第二次 cpx 运行不重复落盘历史、roundIndex 接续、子代理 meta
+  的空 toolUseId 幂等补齐（增量状态从盘上捕获文件重建）
 - `cpx-nonstream-stall.e2e.test.ts` — 非流失败墓碑（proxy 直起层）
 - `cannbot-pack.e2e.test.ts` — npm pack 产物品牌审计（无进程，不涉 harness）
 

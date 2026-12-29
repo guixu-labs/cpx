@@ -25,8 +25,17 @@
 // the conversion logic is independent per the "two independent frameworks" rule.
 
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import type { ProxyRecord, AnthropicContentBlock, AnthropicUsage, OpenAIUsage } from './types';
 import { sessionFilePath, subagentFilePath, subagentMetaPath, sessionMetaPath, appendClaudeLine, writeMeta } from './writer';
+import {
+  opencodeEmitStateFor,
+  dispatchRegistryFor,
+  readSubMeta,
+  inputHash,
+  toolResultHash,
+  type OpencodeDispatch,
+} from './opencode-emit-state';
 
 interface OpenAIMessage {
   role: string;
@@ -53,15 +62,13 @@ interface OpenAIRequestBody {
   model?: string;
 }
 
-// --- per-proxy-process state (one cpx run = one proxy process) ---
-const prevMsgCount = new Map<string, number>(); // contextKey → last request.messages.length (delta)
-const roundCount = new Map<string, number>(); // contextKey → 已发射的 assistant 轮数（cc-wire-round.roundIndex 权威源）
-const mainXSessionId = new Map<string, string>(); // insight sid → first-seen opencode x-session-id
-const sessionMetaWritten = new Set<string>(); // 主会话 sid（已写 cc-session-meta）
-const subMetaWritten = new Set<string>(); // subIds that already got a meta.json
-// task signature (Task tool input.prompt/description) → dispatch meta, collected
-// from main agent responses so child-session meta.json can link back to the spawn.
-const taskDispatch = new Map<string, { toolUseId: string | null; name: string | null; agentType: string | null }>();
+// --- per-proxy-process state ---
+// 增量落盘状态（消息副本计数 / 轮次号 / task 派发登记）不在这里：它们按
+// 捕获文件归 opencode-emit-state 管理，进程首见文件即从盘上重放重建——
+// opencode --continue / --session 续抓沿用同一个 x-session-id、追加同一个
+// 文件，而每次 cpx 运行都是新代理进程，纯内存态会让历史消息整批重落盘、
+// roundIndex 归零（见 opencode-emit-state.ts 头注）。
+const mainXSessionId = new Map<string, string>(); // insight sid → first-seen opencode x-session-id（仅 legacy 无头路由用）
 
 // x_lake 命名空间（docs/lake-schema-spec.md）：信封外一切扩展的声明式
 // 权威源，与 legacy 顶层字段并存写 —— 读方一律 x_lake 优先。
@@ -129,6 +136,33 @@ function toISO(ts: number): string {
   return new Date(ts).toISOString();
 }
 
+// 子会话首条 user 文本（派发 prompt 原文，可能带插件样板前缀）→ 派发登记。
+function lookupDispatch(mainSid: string, msgs: OpenAIMessage[]): OpencodeDispatch | null {
+  for (const m of msgs) {
+    if (m.role !== 'user') continue;
+    const t = typeof m.content === 'string' ? m.content : '';
+    if (!t) continue;
+    const d = dispatchRegistryFor(mainSid).lookup(t);
+    if (d) return d;
+  }
+  return null;
+}
+
+// cc-subagent-meta 行：顶层双写（spec §4.5，老代码读顶层），x_lake 声明式权威源。
+function subMetaLine(subId: string, meta: OpencodeDispatch) {
+  return {
+    toolUseId: meta.toolUseId,
+    name: meta.name,
+    agentType: meta.agentType,
+    x_lake: xLake('cc-subagent-meta', {
+      toolUseId: meta.toolUseId,
+      name: meta.name,
+      agentType: meta.agentType,
+      subagentSessionId: subId,
+    }),
+  };
+}
+
 function mapUsage(usage: AnthropicUsage | OpenAIUsage | null): AnthropicUsage | undefined {
   if (!usage) return undefined;
   // The OpenAIReassembler / reassembleOpenAIJson ALREADY normalized OpenAI wire
@@ -183,16 +217,14 @@ export function emit(rec: ProxyRecord): void {
     mainSid = sid;
   }
 
-  // Collect Task-tool dispatch meta from main agent responses so child-session
-  // meta.json can link back to the spawning tool_use id.
   if (!isSub) {
     // 主会话首次发射：写 cc-session-meta（文件级 producer/framework/protocol 声明，
     // spec §4.4 —— 消费侧恢复 Session.framework=opencode）。opencode 无 claude-code
-    // 版本头，ccVersion 留空（framework='opencode' 已足够区分）。
-    if (!sessionMetaWritten.has(mainSid)) {
-      sessionMetaWritten.add(mainSid);
-      const agent = agentFrameworkOf(rec.userAgent);
-      writeMeta(sessionMetaPath(mainSid), {
+    // 版本头，ccVersion 留空（framework='opencode' 已足够区分）。「已写」以盘上
+    // meta 文件为准（续抓的新进程不重写，也不因内存集合为空而重复写）。
+    const metaPath = sessionMetaPath(mainSid);
+    if (!fs.existsSync(metaPath)) {
+      writeMeta(metaPath, {
         x_lake: xLake('cc-session-meta', {
           producer: 'cpx',
           framework: agent.framework,
@@ -202,42 +234,25 @@ export function emit(rec: ProxyRecord): void {
         }),
       });
     }
-    const blocks = Array.isArray(rec.response.content) ? rec.response.content as AnthropicContentBlock[] : [];
-    for (const b of blocks) {
-      if (b.type !== 'tool_use' || !b.name) continue;
-      const name = b.name.toLowerCase();
-      // 派发工具族识别（与 insight ingest/dispatch-tools.ts 注册表语义对齐——
-      // 两包不互相 import，白名单手工同步）：task 族 + subagent 族。后者是
-      // 自定义派发插件（如 reuseDispatch 实验的 subagent 工具，args 带
-      // agent/sessionID）——不在旧白名单内会让子会话 meta 的 name/agentType
-      // 全空，下游名字链断
-      if (name !== 'task' && !name.includes('task') && !name.includes('subagent')) continue;
-      const inp = b.input as { description?: string; prompt?: string; subagent_type?: string; agent?: string } | undefined;
-      const sig = inp?.prompt ?? inp?.description ?? b.id ?? '';
-      if (sig && !taskDispatch.has(sig)) {
-        taskDispatch.set(sig, {
-          toolUseId: b.id ?? null,
-          name: inp?.description ?? null,
-          agentType: inp?.subagent_type ?? inp?.agent ?? null,
-        });
-      }
-    }
+    // 主响应里的 task 族 tool_use → 派发登记（子会话 meta 回链的数据源）。
+    // 登记表按主会话归 opencode-emit-state：进程首见先从盘上捕获重放。
+    dispatchRegistryFor(mainSid).observe(rec.response.content);
   }
 
-  // Resolve context key + target file. contextKey is per-session (main: its
-  // own sid) so a mid-run resume/fork to another session starts fresh delta
-  // state instead of inheriting the previous session's consumed count.
-  let contextKey: string;
+  // Target file. 增量状态按文件归 opencode-emit-state（主文件 / 每个子代理
+  // 文件各一份），mid-run resume/fork 到另一个会话即另一个文件、另一份状态。
   let targetFile: string;
   let subId: string | null = null;
   if (!isSub) {
-    contextKey = mainSid;
     targetFile = sessionFilePath(mainSid);
   } else {
     subId = xid!;
-    contextKey = subId;
     targetFile = subagentFilePath(mainSid, subId);
   }
+
+  // 增量落盘状态按捕获文件惰性建实例，进程首见即从盘上重放重建（续抓自愈）。
+  const state = opencodeEmitStateFor(targetFile);
+  state.ensureBootstrapped();
 
   // Delta-emit new non-assistant, non-system messages. Skip role:"assistant"
   // (prior responses are emitted as their own rec's assistant line; re-emitting
@@ -245,18 +260,28 @@ export function emit(rec: ProxyRecord): void {
   // extension field on the assistant line). role:"tool" → user line with a
   // tool_result block (the claude-jsonl adapter's collectAllToolResults reads
   // tool_result from user lines).
+  //
+  // 增量判定按「内容哈希的副本序号 vs 已落盘副本数」（multiset），而不是
+  // 「请求里第几条」的游标：续抓时请求体带着全部历史，每条历史消息的副本
+  // 都落在盘上已有的计数内 → 静默跳过；只有真新消息才落盘。历史被 opencode
+  // 压缩改写（条数变化）时游标会错位，multiset 不会。
   const msgs = body.messages;
-  const prev = prevMsgCount.get(contextKey) ?? 0;
-  for (let i = prev; i < msgs.length; i++) {
-    const m = msgs[i];
+  const seen = new Map<string, number>(); // 本请求内副本序号（跨请求/跨进程的已发数在 state）
+  for (const m of msgs) {
     if (m.role === 'assistant') continue;
     if (m.role === 'system') continue;
+    let hash: string;
     if (m.role === 'tool') {
       const tcId = m.tool_call_id ?? '';
       let tcContent: string;
       if (typeof m.content === 'string') tcContent = m.content;
       else if (Array.isArray(m.content)) tcContent = JSON.stringify(m.content);
       else tcContent = '';
+      hash = toolResultHash(tcId, tcContent);
+      if (seen.get(hash) === undefined) seen.set(hash, 0);
+      const occ = seen.get(hash)!;
+      seen.set(hash, occ + 1);
+      if (occ < state.emittedCount(hash)) continue;
       appendClaudeLine(targetFile, {
         type: 'user',
         message: {
@@ -266,63 +291,50 @@ export function emit(rec: ProxyRecord): void {
         timestamp: toISO(rec.receivedAt),
         source: agent.marker,
         x_lake: xLake('cc-wire-input', {
-          roundIndex: roundCount.get(contextKey) ?? 0,
+          roundIndex: state.roundIndex(),
           kind: 'tool-result',
         }),
       });
+      state.noteEmitted(hash, occ);
     } else {
+      const content = convertUserContent(m.content);
+      hash = inputHash(m.role, content);
+      const occ = seen.get(hash) ?? 0;
+      seen.set(hash, occ + 1);
+      if (occ < state.emittedCount(hash)) continue;
       appendClaudeLine(targetFile, {
         type: m.role === 'user' ? 'user' : m.role,
-        message: { role: m.role, content: convertUserContent(m.content) },
+        message: { role: m.role, content },
         timestamp: toISO(rec.receivedAt),
         source: agent.marker,
         x_lake: xLake('cc-wire-input', {
-          roundIndex: roundCount.get(contextKey) ?? 0,
+          roundIndex: state.roundIndex(),
           kind: wireInputKind(m),
         }),
       });
+      state.noteEmitted(hash, occ);
     }
   }
-  prevMsgCount.set(contextKey, msgs.length);
 
-  // Subagent: write meta.json once (link toolUseId best-effort by matching the
-  // child session's first user message to a collected Task dispatch signature).
-  if (isSub && subId && !subMetaWritten.has(subId)) {
-    subMetaWritten.add(subId);
-    let meta: { toolUseId: string | null; name: string | null; agentType: string | null } =
-      { toolUseId: null, name: null, agentType: null };
-    for (const m of msgs) {
-      if (m.role !== 'user') continue;
-      const t = typeof m.content === 'string' ? m.content : '';
-      if (!t) continue;
-      // 精确匹配（内置 task：子会话首条 user 即派发 prompt 原文）失败时回退
-      // 包含式——自定义派发插件（reuseDispatch 的 subagent 工具）会在子会话
-      // 首条 user 前加样板前缀（'You are a subagent spawned by another
-      // session.\n\n' + prompt），精确匹配永远失配 → meta 全空 → 名字链断。
-      // 命中的候选里取最长 sig（最特异）：派发 prompt 常有模板化前缀（短 sig
-      // 是长 sig 前缀时），先收集的短 sig 会被长 prompt 先命中 → 名字写成
-      // 另一个派发的值
-      const d = taskDispatch.get(t)
-        ?? [...taskDispatch.entries()]
-          .filter(([sig]) => sig.length > 16 && t.includes(sig))
-          .reduce<[string, { toolUseId: string | null; name: string | null; agentType: string | null }] | undefined>(
-            (best, cur) => (best == null || cur[0].length > best[0].length ? cur : best),
-            undefined,
-          )?.[1];
-      if (d) { meta = d; break; }
+  // Subagent meta.json：盘上有即「已写」。缺失时写一份（toolUseId best-effort
+  // 按子会话首条 user 文本查派发登记）。已存在但 toolUseId 为空（子会话首轮
+  // 先于父响应落盘，当时登记表里还没有这次派发）→ 现在查得到就补上，只填
+  // 空位、不覆写非空字段（与 claude-linkage 的幂等升级写同一语义）。
+  if (isSub && subId) {
+    const metaPath = subagentMetaPath(mainSid, subId);
+    const existing = readSubMeta(metaPath);
+    if (!existing) {
+      writeMeta(metaPath, subMetaLine(subId, lookupDispatch(mainSid, msgs) ?? { toolUseId: null, name: null, agentType: null }));
+    } else if (!existing.toolUseId) {
+      const d = lookupDispatch(mainSid, msgs);
+      if (d) {
+        writeMeta(metaPath, subMetaLine(subId, {
+          toolUseId: d.toolUseId,
+          name: existing.name ?? d.name,
+          agentType: existing.agentType ?? d.agentType,
+        }));
+      }
     }
-    writeMeta(subagentMetaPath(mainSid, subId), {
-      // 顶层双写（spec §4.5，老代码读顶层），x_lake 声明式权威源（新代码读 data）
-      toolUseId: meta.toolUseId,
-      name: meta.name,
-      agentType: meta.agentType,
-      x_lake: xLake('cc-subagent-meta', {
-        toolUseId: meta.toolUseId,
-        name: meta.name,
-        agentType: meta.agentType,
-        subagentSessionId: subId,
-      }),
-    });
   }
 
   // Emit the response as one assistant line. `system` = the opencode system
@@ -337,8 +349,8 @@ export function emit(rec: ProxyRecord): void {
   const contentBlocks = Array.isArray(rec.response.content)
     ? rec.response.content as AnthropicContentBlock[]
     : [];
-  const roundIndex = roundCount.get(contextKey) ?? 0;
-  roundCount.set(contextKey, roundIndex + 1);
+  const roundIndex = state.roundIndex();
+  state.noteRound();
 
   appendClaudeLine(targetFile, {
     type: 'assistant',

@@ -83,7 +83,9 @@ const CLAUDE_SID_HEADER = 'x-claude-code-session-id';
 // 自己的 header（已验证 dsh 每个模型请求都带）。它让捕获文件与 dsh 原生 session
 // （~/.dsh/sessions/…/session-<uuid>）1:1 对应；缺失时回落 pinned sid。
 const DSH_SID_HEADER = 'x-deepseek-harness-session-id';
-const SAFE_SID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+// 真正的串尾锚：JS 的 `$` 会匹配「末尾换行符之前」，`abc\n` 能通过校验——
+// 用 `(?![\s\S])`（后面再无任何字符）收尾，换行/control 字符一律拒绝。
+const SAFE_SID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}(?![\s\S])/;
 
 /**
  * sid 安全谓词 —— 任何【流入文件路径】的 sid 都必须先过这里。
@@ -131,10 +133,12 @@ export function resolveSession(
     return { sid: defaultSid, protocol };
   }
 
+  // 无钉定 sid 的兜底：header / 路径里的 sid 与上面两条 header 路径走同一条
+  // 校验——不合法的值不能当 sid 用（它会进捕获文件路径），退回指纹 / 匿名。
   const headerSid = headerGet('x-session-id');
   const pathSid = sidFromPath(urlPath);
 
-  let sid: string | null = headerSid ?? pathSid;
+  let sid: string | null = isSafeSid(headerSid) ? headerSid : isSafeSid(pathSid) ? pathSid : null;
   if (!sid) {
     sid = fingerprintUserMessage(body);
   }

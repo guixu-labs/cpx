@@ -17,10 +17,13 @@ const WRAPPER = path.join(PROXY_ROOT, 'cpx-cli');
 
 let TMP: string;
 let CAPTURES: string;
+let HOME: string;
 
 beforeAll(() => {
   TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'cpx-child-exit-code-e2e-'));
   CAPTURES = path.join(TMP, 'captures');
+  HOME = path.join(TMP, 'home');
+  fs.mkdirSync(HOME, { recursive: true });
 });
 
 afterAll(() => {
@@ -34,6 +37,10 @@ function runAgent(exitCode: number) {
     env: {
       ...process.env,
       CANNBOT_PROXY_DIR: CAPTURES,
+      // 抓取目录按现用的变量名也指到临时目录，HOME 同样隔离：cpx 按 HOME 定位 ~/.context-insight，
+      // 继承本机真实的 HOME 会读写开发机的真实抓取目录
+      CONTEXT_PROXY_DIR: CAPTURES,
+      HOME,
       CANNBOT_CPX_INSIGHT_BASE: 'not-a-url',
       CANNBOT_NO_BROWSER: '1',
     },
@@ -61,6 +68,10 @@ describe('cpx child process exit status', () => {
       env: {
         ...process.env,
         CANNBOT_PROXY_DIR: CAPTURES,
+      // 抓取目录按现用的变量名也指到临时目录，HOME 同样隔离：cpx 按 HOME 定位 ~/.context-insight，
+      // 继承本机真实的 HOME 会读写开发机的真实抓取目录
+      CONTEXT_PROXY_DIR: CAPTURES,
+      HOME,
         CANNBOT_CPX_INSIGHT_BASE: 'not-a-url',
         CANNBOT_NO_BROWSER: '1',
       },

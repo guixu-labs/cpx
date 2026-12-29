@@ -127,6 +127,79 @@ describe('writer 7z at rest', () => {
     expect(fs.readFileSync(f, 'utf8')).toBe('x\n');
   });
 
+  it('损坏的 .7z（截断 / 位翻转）：改名隔离 + 告警 + 从空文件继续写（本次记录不再静默全丢）', () => {
+    const f = path.join(tmpRoot, 'cpx-c8.jsonl');
+    // 上一轮会话的正常归档，随后被截断（真实形态：磁盘满 / 复制中断）
+    fs.writeFileSync(f, '{"type":"user","message":{"role":"user","content":"历史"}}\n');
+    const z = compressCaptureFile(f);
+    const archive = fs.readFileSync(z);
+    fs.writeFileSync(z, archive.subarray(0, Math.floor(archive.length / 2)));
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      // resume：emitter 的追加经 ensureWritableCapture → 解压失败 → 隔离
+      expect(() => appendClaudeLine(f, { type: 'assistant', v: 'new' })).not.toThrow();
+      expect(err).toHaveBeenCalled();
+      expect(String(err.mock.calls[0][0])).toContain('压缩档损坏');
+    } finally {
+      err.mockRestore();
+    }
+    // 原压缩档不在原位；隔离件保留现场（文件名带 .corrupt-<时间戳>）
+    expect(fs.existsSync(z)).toBe(false);
+    const quarantined = fs.readdirSync(tmpRoot).filter((n) => n.startsWith('cpx-c8.jsonl.7z.corrupt-'));
+    expect(quarantined).toHaveLength(1);
+    expect(fs.statSync(path.join(tmpRoot, quarantined[0])).size).toBe(Math.floor(archive.length / 2));
+    // 本次运行从空文件继续：新记录已落盘
+    expect(fs.existsSync(f)).toBe(true);
+    expect(readCaptureText(f)).toContain('"v":"new"');
+    expect(readCaptureText(f)).not.toContain('历史'); // 历史在隔离件里，不与本次记录混淆
+    // 之后的追加照常（不再每次重复失败）
+    appendClaudeLine(f, { type: 'user', v: 'next' });
+    expect(readCaptureText(f).split('\n').filter(Boolean)).toHaveLength(2);
+    // 隔离件不匹配 cpx list 的 <stem>.jsonl(.7z|.gz) 形态，不会被当成会话
+    expect(quarantined[0].match(/^(.+)\.jsonl(\.7z|\.gz)?$/)).toBeNull();
+  });
+
+  it('损坏的存量 .gz 同样隔离；隔离后仍可正常压缩归档', () => {
+    const f = path.join(tmpRoot, 'cpx-c9.jsonl');
+    fs.writeFileSync(`${f}.gz`, Buffer.concat([zlib.gzipSync(Buffer.from('legacy\n')).subarray(0, 5), Buffer.from('garbage')]));
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      expect(ensureWritableCapture(f)).toBe(f);
+    } finally {
+      err.mockRestore();
+    }
+    expect(fs.existsSync(`${f}.gz`)).toBe(false);
+    expect(fs.readdirSync(tmpRoot).some((n) => n.startsWith('cpx-c9.jsonl.gz.corrupt-'))).toBe(true);
+    appendClaudeLine(f, { type: 'user', v: 1 });
+    const z = compressCaptureFile(f);
+    expect(readCaptureText(z)).toContain('"v":1');
+  });
+
+  it.skipIf(process.getuid?.() === 0)('改名隔离失败（目录只读）：保留原件、如实告警、仍从空文件写', () => {
+    // root 无视目录权限位（改名会成功），用例语义不成立——跳过
+    const roDir = path.join(tmpRoot, 'ro');
+    fs.mkdirSync(roDir);
+    const f = path.join(roDir, 'cpx-c10.jsonl');
+    fs.writeFileSync(f, 'x\n');
+    const z = compressCaptureFile(f);
+    fs.writeFileSync(z, 'broken');
+    fs.chmodSync(roDir, 0o500);
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    let out: string | null = null;
+    let warnings = '';
+    try {
+      out = ensureWritableCapture(f);
+      // mockRestore 会清空调用记录：在恢复前取走告警文本
+      warnings = err.mock.calls.map((c) => String(c[0])).join('\n');
+    } finally {
+      err.mockRestore();
+      fs.chmodSync(roDir, 0o700);
+    }
+    expect(out!).toBe(f);
+    expect(fs.existsSync(z)).toBe(true); // 改不了名：损坏原件原地保留
+    expect(warnings).toContain('无法改名隔离');
+  });
+
   it('ensure7z：gz → 7z 转换（staging 迁移用），内容不变、幂等', () => {
     const f = path.join(tmpRoot, 'cpx-s6.jsonl');
     fs.writeFileSync(`${f}.gz`, zlib.gzipSync(Buffer.from('legacy body\n')));

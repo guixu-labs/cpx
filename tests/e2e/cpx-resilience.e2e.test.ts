@@ -8,8 +8,9 @@
 
 // 韧性与边界旅程（真实现场的五种异常形态 + 一种积压形态）：
 //   ① 上游 5xx：错误原样透传给 agent（诊断信息零吞），轮次仍捕获
-//   ② SIGINT 快速收尾：Ctrl-C → 退出码 130、占位/manifest 清净、代理
-//      零泄漏（收尾不变量）；顺带锁 `cpx status` 的活会话观测面
+//   ② SIGINT 收尾：Ctrl-C → 退出码 130、占位/manifest 清净、代理零泄漏
+//      （收尾不变量；cpx 的退出跟随 agent，第一拍信号后 agent 未退时 cpx
+//      不自行退出）；顺带锁 `cpx status` 的活会话观测面
 //   ③ 大体量：1MB 级消息体双向保真（转发字节原样 + 捕获全文）
 //   ④ gzip 请求体：转发侧字节不动（content-encoding 原样），捕获侧
 //      透明解压（两半各证一半，合起来才是完整契约）
@@ -18,12 +19,13 @@
 //   ⑥ 陈旧占位清扫：上次 SIGKILL 残留的 0 字节占位，下次启动即扫除
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createSandbox, type Sandbox } from './harness/sandbox';
 import { startUpstreamStub, sseBody, type UpstreamStub, type UpstreamScript } from './harness/upstream-stub';
 import { protocolAgent, rawAgent } from './harness/fake-agent';
 import { readCaptureLines, assertClaudeJsonlContract } from './harness/capture';
-import { runCpx, startCpx, runCommand, readAgentResponse } from './harness/session';
+import { runCpx, startCpx, runCommand, readAgentResponse, readSidDump } from './harness/session';
 import { ENV, ROUTES } from './harness/constants';
 
 let sandbox: Sandbox;
@@ -107,12 +109,19 @@ describe('cpx 韧性与边界（5xx / SIGINT / 大体量 / gzip / 到达序 / �
     expect(st.output).toMatch(/proxy processes : \d+ running/);
     expect(st.output).toContain(`sid ${pinned}`);
 
-    // SIGINT：wrapper 是 exec 单进程，信号直达 cpx-cli
+    // Ctrl+C：终端向前台进程组群发，cpx 与 agent 各收一份。先只发 cpx
+    //（wrapper 是 exec 单进程，信号直达 cpx-cli）：cpx 的退出跟随 agent——
+    // agent 还活着时代理必须在（它是 agent 的模型入口），cpx 不得自行退出
     session.child.kill('SIGINT');
+    await new Promise((r) => setTimeout(r, 1000));
+    expect(session.child.exitCode, '第一拍 SIGINT 后 agent 仍在运行，cpx 不得自行退出').toBeNull();
+    expect(readSidDump(sandbox, 'fake-res-sleep')).toBe(pinned); // agent 仍在
+    // 再把 agent 那一份补上（睡眠 agent 无 SIGINT handler → 立即终止）
+    spawnSync('pkill', ['-INT', '-f', agent.path]);
     const done = await session.done;
     expect(done.code, `cpx output on SIGINT:\n${done.output}`).toBe(130);
 
-    // 本会话占位（0 字节）+ 运行清单被信号路径清理（dropSessionScratch）
+    // 本会话占位（0 字节）+ 运行清单被同一条收尾清理（finalizeSession）
     for (const ext of ['.jsonl', '.jsonl.7z', '.jsonl.gz', '.sids']) {
       const p = `${sandbox.captures}/cpx-${pinned}${ext}`;
       expect(fs.existsSync(p), `leftover ${p} after SIGINT`).toBe(false);
@@ -120,6 +129,7 @@ describe('cpx 韧性与边界（5xx / SIGINT / 大体量 / gzip / 到达序 / �
     // 代理零存活（并行 spec 各有代理——只断言本会话的 sid 已从活清单消失）
     const st2 = await runCommand(sandbox, 'bash', ['cpx-cli', 'status']);
     expect(st2.output).not.toContain(`sid ${pinned}`);
+    expect(spawnSync('pgrep', ['-f', agent.path]).status, 'sleeping agent must be gone').not.toBe(0);
   }, 120_000);
 
   it('③ 大体量：1MB 消息体双向保真', async () => {
