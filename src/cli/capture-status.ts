@@ -281,9 +281,12 @@ export function renderStatus(view: StatusView, dedupOf: (file: string) => { save
     lines.push(`  pid ${c.pid}  port ${c.port ?? '-'}  已运行 ${fmtAge(c.ageSec)}  合计 ${fmtSize(c.bytes)}${stale}`);
     lines.push(`    会话 ${c.sid ?? '-'}`);
     if (c.state) {
-      const last = c.state.lastStatus == null
+      // lastStatus 与 lastResponseAt 一起判空：readRunState 不保证两者成对，
+      // 旧版本或手改的状态文件可能只有 lastStatus、lastResponseAt 为 null，
+      // 此时相减会把 null 当 0 算出一个无意义的巨大时长。
+      const last = c.state.lastStatus == null || c.state.lastResponseAt == null
         ? ''
-        : `  最近一次 ${c.state.lastStatus}${c.state.lastStatus >= 400 ? '（失败）' : ''}  ${fmtAge((view.now.getTime() - c.state.lastResponseAt!) / 1000)}前`;
+        : `  最近一次 ${c.state.lastStatus}${c.state.lastStatus >= 400 ? '（失败）' : ''}  ${fmtAge((view.now.getTime() - c.state.lastResponseAt) / 1000)}前`;
       lines.push(`    进行中的请求 ${c.state.inflight} 个  已完成 ${c.state.requests} 个${last}`);
     }
     if (c.files.length === 0) {

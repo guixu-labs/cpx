@@ -141,6 +141,24 @@ describe('上游失败响应的原因落盘', () => {
     expect(err.message).toContain('invalid x-api-key');
   }, 60_000);
 
+  it('⑥ 流式 503 错误体尾部多字节序列被截断：flush 的替换字符保留在 excerpt', async () => {
+    const sid = 'e2e-err-truncated-tail';
+    // "错" 的 UTF-8 为 E9 94 99，只发前两字节 E9 94 就收尾——尾段 flush 产出
+    // 替换字符 U+FFFD，应并入 errorBody（重组器看到的尾段含它，excerpt 也应含它）。
+    const body = Buffer.concat([Buffer.from('overload '), Buffer.from([0xe9, 0x94])]);
+    stub.script(ROUTES.anthropic, {
+      kind: 'raw', status: 503, headers: { 'content-type': 'text/plain' }, body,
+    });
+    const proxy = await startProxy(sid);
+    const res = await post(proxy, true);
+    expect(res.status).toBe(503);
+
+    const data = await assistantRound(sid);
+    expect(data.status).toBe(503);
+    expect(data.error).toMatchObject({ type: null, message: null });
+    expect(data.error.excerpt).toContain('\uFFFD');
+  }, 60_000);
+
   it('⑤ 正常响应：记录里没有 error 字段', async () => {
     const sid = 'e2e-err-ok';
     stub.script(ROUTES.anthropic, {

@@ -362,8 +362,11 @@ async function handleStream(
         if (dumpId && dumpedText.length < DUMP_BODY_CAP) dumpedText += chunk;
       }
     }
-    // flush trailing multibyte bytes
-    captureChunk(decoder.decode());
+    // flush trailing multibyte bytes；尾段 flush 也并入 errorBody，与重组器
+    // 看到的尾段一致（不完整的多字节序列在 flush 时产出替换字符）。
+    const tail = decoder.decode();
+    if (upstreamRes.status >= 400 && errorBody.length < ERROR_BODY_CAP) errorBody += tail;
+    captureChunk(tail);
   } catch (err) {
     if (!clientGone) {
       upstreamFailed = true;

@@ -89,6 +89,24 @@ describe('cpx status 的输出', () => {
     expect(idle).toContain('context-insight : down');
   });
 
+  it('状态文件只有 lastStatus、lastResponseAt 为 null：不显示无意义时长', () => {
+    // 旧版本/手改的状态文件可能 lastStatus 与 lastResponseAt 不一致，相减会把 null 当 0。
+    fs.writeFileSync(runStatePath('state-partial'), JSON.stringify({
+      schema: 'cpx-run-state', pid: 4242, port: 1, sid: 'state-partial',
+      startedAt: 0, inflight: 0, requests: 1, lastRequestAt: 1,
+      lastResponseAt: null, lastStatus: 500,
+    }));
+    const [c] = liveCaptures([{ ...proxy, sid: 'state-partial' }], Date.now(), new Map(), () => true);
+    expect(c.state?.lastStatus).toBe(500);
+    expect(c.state?.lastResponseAt).toBeNull();
+    const text = renderStatus({
+      insightUp: true, insightBase: 'x', dir, dedupInjection: false,
+      live: [c], entries: [], dirBytes: 0, tick: null, now: new Date(),
+    }, () => null);
+    expect(text).toContain('进行中的请求 0 个  已完成 1 个');
+    expect(text).not.toContain('最近一次');
+  });
+
   it('持续刷新模式：带刷新序号，不调用去重统计', () => {
     let dedupCalls = 0;
     const text = renderStatus({

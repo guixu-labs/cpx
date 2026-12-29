@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { sessionFilePath, sidsFilePath, resolveCapturePath, compressCaptureFile, readCaptureText, updateSessionMeta } from '../writer.ts';
 import { isSafeSid } from '../session-resolver';
 import {
-  captureDirBytes, dedupStats, fmtAge, fmtLocalTime, fmtSize, liveCaptures, renderStatus, scanCaptureEntries,
+  captureDirBytes, dedupStats, fmtLocalTime, fmtSize, liveCaptures, renderStatus, scanCaptureEntries,
 } from './capture-status.ts';
 import {
   DEFAULT_KEEP_DAYS, flagValue, formatPruneList, parsePruneArgs, parseSize, removeEntry, selectPrunable, withDiskUsage,
@@ -594,13 +594,6 @@ async function triggerIngest(sid: string, jsonlPath: string): Promise<{ imported
 
 async function probeUrl(url: string, ms: number): Promise<boolean> {
   try { const r = await fetch(url, { signal: AbortSignal.timeout(ms) }); return r.ok || r.status < 500; } catch { return false; }
-}
-
-function fmtAge(s: number | null): string {
-  if (s == null || !Number.isFinite(s)) return '-';
-  if (s < 60) return `${Math.round(s)}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m${Math.round(s % 60)}s`;
-  return `${Math.floor(s / 3600)}h${Math.floor((s % 3600) / 60)}m`;
 }
 
 function isAlive(pid: number): boolean {
