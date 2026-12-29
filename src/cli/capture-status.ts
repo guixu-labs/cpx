@@ -189,7 +189,9 @@ export function liveCaptures(
       const st = readFileState(file);
       if (!st) continue;
       const growth = prevSizes.has(file) ? Math.max(0, st.size - prevSizes.get(file)!) : null;
-      files.push({ file: path.basename(file), sid, size: st.size, writeAgoSec: (now - st.mt) / 1000, growth });
+      // 文件的修改时间可能比 Date.now() 略晚（两个时钟的精度不同），刚写完的文件按 0 秒前算
+      const writeAgoSec = Math.max(0, (now - st.mt) / 1000);
+      files.push({ file: path.basename(file), sid, size: st.size, writeAgoSec, growth });
     }
     out.push({
       pid: p.pid,

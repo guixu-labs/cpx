@@ -55,6 +55,12 @@ describe('正在抓取的会话：以代理的会话清单为准', () => {
     expect(real.writeAgoSec).toBeLessThan(5);
     expect(real.growth).toBeNull();
     expect(c.bytes).toBe(fs.statSync(sessionFilePath(PIN)).size + fs.statSync(sessionFilePath(REAL)).size);
+
+    // 文件的修改时间比 now 还晚（时钟精度不同时会出现）：按 0 秒前算，不出负数
+    const later = new Date(now + 5000);
+    fs.utimesSync(sessionFilePath(REAL), later, later);
+    const [c2] = liveCaptures([proxy], now);
+    expect(c2.files.find(f => f.sid === REAL)!.writeAgoSec).toBe(0);
   });
 
   it('与上一次刷新相比新写入的字节数；没有变化时为 0', () => {
