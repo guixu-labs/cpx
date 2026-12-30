@@ -25,7 +25,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { ProxyRecord, Protocol, AnthropicContentBlock, AnthropicUsage, OpenAIUsage } from './types';
-import { sessionFilePath, sessionMetaPath, subagentFilePath, subagentMetaPath, appendClaudeLine, writeMeta, PROXY_DIR } from './writer';
+import { sessionFilePath, sessionMetaPath, subagentFilePath, subagentMetaPath, appendClaudeLine, writeMeta, PROXY_DIR, agentCwd } from './writer';
 import { isSafeSid } from './session-resolver';
 import { linkageFor, subagentTaskTextOf, DISPATCH_TOOL_ALIAS } from './claude-linkage';
 import { emitStateFor, textOf, isInjectionText } from './claude-emit-state';
@@ -332,6 +332,7 @@ export function emit(rec: ProxyRecord): void {
           protocol: rec.protocol,
           ccVersion: ccVersionFromSystem(body.system),
           sid,
+          cwd: agentCwd(),
         }),
       });
     }
@@ -489,6 +490,7 @@ export function emit(rec: ProxyRecord): void {
       ttftMs: rec.ttftMs ?? undefined,
       stopReason: rec.response.stop_reason ?? undefined,
       status: rec.response.status,
+      error: rec.response.error ?? undefined,
       ccVersion: ccVersionFromSystem(body.system) ?? undefined,
     }),
   });

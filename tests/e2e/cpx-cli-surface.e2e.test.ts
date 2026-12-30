@@ -105,7 +105,7 @@ describe('cpx CLI 面（--version/--help/completion/list/config 联动）', () =
     // cpx-config.json 落在捕获目录旁（proxy 热读路径 = dirname(CONTEXT_PROXY_DIR)）
     const cfgFile = path.join(sandbox.root, 'cpx-config.json');
     expect(fs.existsSync(cfgFile)).toBe(true);
-    expect(JSON.parse(fs.readFileSync(cfgFile, 'utf8'))).toEqual({ dedupInjection: true });
+    expect(JSON.parse(fs.readFileSync(cfgFile, 'utf8'))).toMatchObject({ dedupInjection: true });
 
     // 旅程：注入 byte 级重发 → [已压缩] 占位（文件开关被 proxy 热读生效）
     stub.scriptQueue(ROUTES.anthropic, [

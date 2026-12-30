@@ -12,9 +12,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { sessionFilePath, sidsFilePath, resolveCapturePath, compressCaptureFile, readCaptureText, sessionMetaPath } from '../writer.ts';
+import { sessionFilePath, sidsFilePath, resolveCapturePath, compressCaptureFile, readCaptureText, updateSessionMeta } from '../writer.ts';
 import { isSafeSid } from '../session-resolver';
-import { readEnvelopeWithLegacy } from '../envelope.ts';
+import {
+  captureDirBytes, dedupStats, fmtLocalTime, fmtSize, liveCaptures, renderStatus, scanCaptureEntries,
+} from './capture-status.ts';
+import {
+  DEFAULT_KEEP_DAYS, flagValue, formatPruneList, parsePruneArgs, parseSize, removeEntry, selectPrunable, withDiskUsage,
+} from './capture-retention.ts';
+import { createInterface } from 'node:readline';
 import { VERSION, VERSION_DISPLAY } from '../version.ts';
 import { redactString } from '../redactor.ts';
 import { parseOpencodeProvider, readAuthProvidersFromFile, readCustomProvidersFromInlineConfig, readCustomProvidersFromRoots, readInlineConfigContent, resolveProviderIds, opencodeConfigRoots, readModelsDevUpstreams } from './opencode-providers';
@@ -42,14 +48,23 @@ const CPX_CONFIG_FILE = path.join(path.dirname(PROXY_DIR), 'cpx-config.json');
 interface CpxConfig {
   /** 注入压缩：记录 jsonl 时把重复的注册表/skills 注入替换为 [已压缩] 标记。默认关闭。 */
   dedupInjection: boolean;
+  /** 抓取目录的占用上限（字节）。会话结束时超过上限就从最旧的会话开始删，只动超过
+   *  keepDays 天的会话。不设时不自动删。 */
+  maxCaptureBytes: number | null;
+  /** 自动清理时，最近这么多天内的会话不删。默认 7。 */
+  keepDays: number;
 }
 
 function loadCpxConfig(): CpxConfig {
   try {
     const raw = JSON.parse(fs.readFileSync(CPX_CONFIG_FILE, 'utf-8'));
-    return { dedupInjection: raw.dedupInjection === true };
+    return {
+      dedupInjection: raw.dedupInjection === true,
+      maxCaptureBytes: typeof raw.maxCaptureBytes === 'number' && raw.maxCaptureBytes > 0 ? raw.maxCaptureBytes : null,
+      keepDays: typeof raw.keepDays === 'number' && raw.keepDays >= 0 ? raw.keepDays : DEFAULT_KEEP_DAYS,
+    };
   } catch {
-    return { dedupInjection: false };
+    return { dedupInjection: false, maxCaptureBytes: null, keepDays: DEFAULT_KEEP_DAYS };
   }
 }
 
@@ -66,12 +81,34 @@ function runConfig(args: string[]): void {
     console.log(`dedup injection : ${cfg.dedupInjection ? 'on' : 'off'}  (已写入 ${CPX_CONFIG_FILE})`);
     return;
   }
+  if (args[0] === 'max-size' && args.length >= 2) {
+    if (args[1] === 'off') {
+      cfg.maxCaptureBytes = null;
+    } else {
+      const b = parseSize(args[1]);
+      if (b == null || b <= 0) { console.error(`写法像这样：cpx config max-size 5GB（或 off 关闭），收到：${args[1]}`); process.exit(2); }
+      cfg.maxCaptureBytes = b;
+    }
+    saveCpxConfig(cfg);
+    console.log(`max-size        : ${cfg.maxCaptureBytes == null ? 'off' : fmtSize(cfg.maxCaptureBytes)}  (会话结束时抓取目录超过上限就自动清理超过 ${cfg.keepDays} 天的会话；已写入 ${CPX_CONFIG_FILE})`);
+    return;
+  }
+  if (args[0] === 'keep-days' && args.length >= 2) {
+    const n = Number(args[1]);
+    if (!Number.isInteger(n) || n < 0) { console.error(`keep-days 要是非负整数（天），收到：${args[1]}`); process.exit(2); }
+    cfg.keepDays = n;
+    saveCpxConfig(cfg);
+    console.log(`keep-days       : ${cfg.keepDays}  (自动清理不动最近这么多天内的会话；已写入 ${CPX_CONFIG_FILE})`);
+    return;
+  }
   if (args.length === 0) {
     console.log(`config file     : ${CPX_CONFIG_FILE}`);
+    console.log(`max-size        : ${cfg.maxCaptureBytes == null ? 'off' : fmtSize(cfg.maxCaptureBytes)}  (cpx config max-size 5GB 设置上限，off 关闭；会话结束时检查)`);
+    console.log(`keep-days       : ${cfg.keepDays}  (cpx config keep-days 7；自动清理不动最近这么多天内的会话)`);
     console.log(`dedup injection : ${cfg.dedupInjection ? 'on' : 'off'}   (cpx config dedup on|off 切换，热生效；压缩仅作用于捕获记录，不改动转发)`);
     return;
   }
-  console.error('用法: cpx config [dedup on|off]');
+  console.error('用法: cpx config [dedup on|off | max-size <大小>|off | keep-days <天>]');
   process.exit(2);
 }
 // 发现契约（env → 用户级端口登记 → 21025 兜底）：多人服务器上每人各自端口
@@ -84,8 +121,18 @@ const USAGE = `cpx ${VERSION_DISPLAY} — agent↔模型明文捕获代理编排
   cpx <agent-cmd> [args...]              例: cpx claude / cpx codex / cpx cannbot / cpx dsh
   cpx --agent <claude|opencode|cannbot|codex|dsh|openai|generic> -- <cmd> [args]
   cpx list                              列出全部捕获会话文件（按时间降序，只读）
-  cpx status [--kill [--all]]            查看状态；--kill 清理孤儿 proxy（父进程已死的泄漏实例），--all 连活跃会话一起清
-  cpx config [dedup on|off]              查看/配置注入压缩（默认 off，热生效，只压缩捕获记录不改转发）
+  cpx status [--watch[=秒]] [--kill [--all]]
+                                        查看抓取状态：正在抓哪些会话、各写了多少、最近 8 个抓取和磁盘占用。
+                                        --watch 每 2 秒刷新一次（--watch=5 改为每 5 秒），Ctrl+C 退出；
+                                        --kill 清理孤儿 proxy（父进程已死的泄漏实例），--all 连活跃会话一起清
+  cpx list [--project <目录关键字>]      列出抓取会话（按时间降序，只读）；--project 只看某个项目目录下的
+  cpx prune --days <天> | --max-size <大小> [--imported-only] [--dry-run] [--yes]
+                                        清理抓取文件：--days 删超过这么多天没改过的；--max-size 在总占用超过上限时
+                                        从最旧的删起。只删已压缩归档、没有代理在写的会话；先列出来确认后再删，
+                                        --dry-run 只列不删；--imported-only 只删已经导入 insight 的
+  cpx config [dedup on|off | max-size <大小>|off | keep-days <天>]
+                                        查看/配置：注入压缩（默认 off，热生效）；max-size 抓取目录占用上限，
+                                        会话结束时超过就自动清理（只动超过 keep-days 天的会话，默认 7 天）
   cpx completion [bash|zsh] [--install]  打印/安装 Tab 补全脚本（首次运行已自动装配，此处为手动修复入口；agent 命令之后不越界）
   cpx --version | -v                     版本号 + 生效代码路径（多仓共存时确认当前副本）
   cpx --help | -h                        本帮助
@@ -134,6 +181,7 @@ function startSessionProxy(sid: string, upstreams: ProxyUpstreams): Promise<Sess
           ...process.env,
           CONTEXT_PROXY_PORT: '0',
           CONTEXT_PROXY_SESSION_ID: sid,
+          CONTEXT_PROXY_CWD: process.cwd(),
           CONTEXT_PROXY_ANTHROPIC_UPSTREAM: upstreams.anthropic.upstream,
           CONTEXT_PROXY_OPENAI_UPSTREAM: upstreams.openai.upstream,
           CONTEXT_PROXY_RESPONSES_UPSTREAM: upstreams.responses.upstream,
@@ -548,13 +596,6 @@ async function probeUrl(url: string, ms: number): Promise<boolean> {
   try { const r = await fetch(url, { signal: AbortSignal.timeout(ms) }); return r.ok || r.status < 500; } catch { return false; }
 }
 
-function fmtAge(s: number | null): string {
-  if (s == null || !Number.isFinite(s)) return '-';
-  if (s < 60) return `${Math.round(s)}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m${Math.round(s % 60)}s`;
-  return `${Math.floor(s / 3600)}h${Math.floor((s % 3600) / 60)}m`;
-}
-
 function isAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch { return false; }
 }
@@ -566,22 +607,28 @@ async function killProcs(pids: number[]): Promise<void> {
   for (const pid of pids) { if (isAlive(pid)) { try { process.kill(pid, 'SIGKILL'); } catch { /* */ } } }
 }
 
-function fmtSize(b: number): string {
-  if (b < 1048576) return `${(b / 1024).toFixed(1)}KB`;
-  return `${(b / 1048576).toFixed(1)}MB`;
+// ── `cpx status` — 抓取状态（单次输出，或 --watch 持续刷新）──────────────
+// 文件的扫描、正在抓取的判定和排版都在 capture-status.ts；这里只负责取数和
+// 刷新循环。持续刷新时每轮重新探测代理进程（会话随时开始和结束），insight
+// 是否在线只在启动时探一次。
+
+const WATCH_DEFAULT_SEC = 2;
+
+function parseWatch(flags: string[]): { watch: boolean; intervalSec: number } {
+  const f = flags.find(x => x === '--watch' || x === '-w' || x.startsWith('--watch='));
+  if (!f) return { watch: false, intervalSec: WATCH_DEFAULT_SEC };
+  const eq = f.indexOf('=');
+  if (eq < 0) return { watch: true, intervalSec: WATCH_DEFAULT_SEC };
+  const n = Number(f.slice(eq + 1));
+  if (!Number.isFinite(n) || n < 1) {
+    console.error(`--watch 的间隔要是不小于 1 的秒数，收到：${f.slice(eq + 1)}`);
+    process.exit(2);
+  }
+  return { watch: true, intervalSec: n };
 }
 
-async function runStatus(opts: { kill?: boolean; all?: boolean } = {}): Promise<void> {
-  const proxies = dedupePairs(findProxyProcs());
-  const insightUp = await probeUrl(`${INSIGHT_BASE}/api/observe/data?pageSize=1`, 1500);
-
-  console.log(`context-insight : ${insightUp ? `up   ${INSIGHT_BASE}` : 'down (capture runs without it; import via insight Web UI)'}`);
-  console.log(`proxy processes : ${proxies.length} running${proxies.length === 0 ? '  (none — proxy only lives during a cpx run)' : ''}`);
-  for (const p of proxies) {
-    const stale = isOrphanedProc(p, isAlive) ? '  [stale: orphaned (parent gone)]' : '';
-    console.log(`  pid ${p.pid}  port ${p.port ?? '-'}  age ${fmtAge(p.ageSec)}${stale}`);
-    console.log(`    sid ${p.sid ?? '-'}  upstream ${p.upstream ?? '-'}`);
-  }
+async function runStatus(opts: { kill?: boolean; all?: boolean; watch?: boolean; intervalSec?: number } = {}): Promise<void> {
+  let proxies = dedupePairs(findProxyProcs());
 
   if (opts.kill) {
     // env 标记模型下 sid 恒非空：孤儿 = 父进程已死（cpx-cli 退出后泄漏的
@@ -589,162 +636,63 @@ async function runStatus(opts: { kill?: boolean; all?: boolean } = {}): Promise<
     const targets = opts.all ? proxies : proxies.filter(p => isOrphanedProc(p, isAlive));
     const spared = proxies.length - targets.length;
     if (!targets.length) {
-      console.log(`\nkill: nothing to ${opts.all ? 'kill (no proxy procs)' : 'kill (no stale orphans)'}`);
+      console.log(`kill: nothing to ${opts.all ? 'kill (no proxy procs)' : 'kill (no stale orphans)'}`);
     } else {
       const label = opts.all ? 'proxy process(es)' : 'stale orphan(s)';
-      console.log(`\nkill: terminating ${targets.length} ${label} (spared ${spared} live session(s)) ...`);
+      console.log(`kill: terminating ${targets.length} ${label} (spared ${spared} live session(s)) ...`);
       await killProcs(targets.map(t => t.pid));
       const remaining = dedupePairs(findProxyProcs());
       console.log(`  done. ${remaining.length} still running.`);
     }
+    proxies = dedupePairs(findProxyProcs());
   }
 
-  console.log(`captures dir    : ${PROXY_DIR}`);
-  console.log(`dedup injection : ${loadCpxConfig().dedupInjection ? 'on' : 'off'}  (cpx config dedup on|off)`);
-  let caps: { f: string; size: number; mt: number }[] = [];
-  try {
-    caps = fs.readdirSync(PROXY_DIR)
-      .filter(f => f.endsWith('.jsonl') || f.endsWith('.jsonl.gz') || f.endsWith('.jsonl.7z'))
-      .map(f => { try { const st = fs.statSync(path.join(PROXY_DIR, f)); return st.size === 0 ? null : { f, size: st.size, mt: st.mtimeMs }; } catch { return null; } })
-      .filter((x): x is { f: string; size: number; mt: number } => !!x)
-      .sort((a, b) => b.mt - a.mt)
-      .slice(0, 8);
-  } catch { console.log('  (dir missing)'); }
-  if (caps.length) {
-    const now = Date.now() / 1000;
-    console.log('recent captures :');
-    let savedTotal = 0;
-    let dedupTotal = 0;
-    for (const c of caps) {
-      const { savedChars, dedupedCount } = dedupStats(path.join(PROXY_DIR, c.f));
-      savedTotal += savedChars;
-      dedupTotal += dedupedCount;
-      const ratio = savedChars / (c.size + savedChars);
-      const comp = dedupedCount > 0
-        ? `  dedup ×${dedupedCount}  压缩率 ${(ratio * 100).toFixed(1)}%`
-        : '';
-      console.log(`  ${c.f}   ${fmtSize(c.size).padStart(9)}   ${fmtAge(now - c.mt / 1000)} ago${comp}`);
+  const insightUp = await probeUrl(`${INSIGHT_BASE}/api/observe/data?pageSize=1`, 1500);
+  const dedupOn = loadCpxConfig().dedupInjection;
+  const dedupOf = (file: string) => dedupStats(file, readCaptureText);
+  let prevSizes = new Map<string, number>();
+  let tick = 0;
+
+  for (;;) {
+    const live = liveCaptures(proxies, Date.now(), prevSizes);
+    prevSizes = new Map(live.flatMap(c => c.files.map(f => [path.join(PROXY_DIR, f.file), f.size] as const)));
+    const text = renderStatus({
+      insightUp, insightBase: INSIGHT_BASE, dir: PROXY_DIR, dedupInjection: dedupOn,
+      live, entries: scanCaptureEntries(), dirBytes: captureDirBytes(PROXY_DIR),
+      tick: opts.watch ? tick : null, now: new Date(),
+    }, dedupOf);
+    if (!opts.watch) {
+      console.log(text);
+      return;
     }
-    if (dedupTotal > 0) {
-      const allSize = caps.reduce((s, c) => s + c.size, 0);
-      console.log(`  注入去重合计    : ${dedupTotal} 份重复注入已压缩，节省约 ${fmtSize(savedTotal)}（压缩率 ${(savedTotal / (allSize + savedTotal) * 100).toFixed(1)}%）`);
-    }
+    // 清屏后把光标移到左上角再写：每轮输出长度可能不同，不清屏会留下上一轮的尾巴
+    process.stdout.write(`\x1b[2J\x1b[H${text}\n`);
+    tick += 1;
+    await new Promise(r => setTimeout(r, (opts.intervalSec ?? WATCH_DEFAULT_SEC) * 1000));
+    proxies = dedupePairs(findProxyProcs());
   }
 }
 
-// Sum dedup marker lines in a capture: {deduped:true, originalChars} lines
-// record how much repeated injection content was replaced by a marker.
-function dedupStats(file: string): { savedChars: number; dedupedCount: number } {
-  let savedChars = 0;
-  let dedupedCount = 0;
-  try {
-    const raw = readCaptureText(file).split('\n');
-    for (const line of raw) {
-      if (!line.includes('"deduped":true')) continue;
-      try {
-        const j = JSON.parse(line);
-        if (j.deduped === true && typeof j.originalChars === 'number') {
-          savedChars += j.originalChars;
-          dedupedCount++;
-        }
-      } catch { /* skip malformed */ }
-    }
-  } catch { /* unreadable */ }
-  return { savedChars, dedupedCount };
-}
-
-// ── `cpx list` — 捕获会话清单（只读，按 mtime 降序）──────────────────────
+// ── `cpx list` — 抓取会话清单（只读，按最后修改时间降序）──────────────────
 // 导入是 insight 的职责（Web UI「Import Session」支持选 proxy 目录扫描；
-// 捕获退出时若 insight 在运行则自动导入）。list 只回答"我捕了什么"：sid
-// （= insight taskId）、大小、框架（cc-session-meta 声明）、子代理数、压缩状态。
-// 同 stem 的明文/压缩态合并为一条（明文优先 = live/resume scratch 态，
-// writer.resolveCapturePath 同款优先级）。
+// 抓取退出时若 insight 在运行则自动导入）。list 只回答「抓了什么」：会话 id
+// （= insight 里的 taskId）、大小、框架（cc-session-meta 声明）、子代理数、
+// 压缩状态。同一步的明文 / 压缩态合并成一条（明文优先）。
 
-interface CaptureEntry {
-  sid: string;
-  file: string;
-  size: number;
-  mt: number;
-  framework: string | null;
-  protocol: string | null;
-  subagents: number;
-  live: boolean;
+/** `--project <关键字>` 的值：只列出抓取时 agent 的工作目录包含这个关键字的会话。 */
+function projectFilterOf(argv: string[]): string | null {
+  const v = flagValue(argv, '--project') ?? flagValue(argv, '-p');
+  return v == null || v === '' ? null : v;
 }
 
-function readSessionMetaFor(stem: string, sid: string): { framework: string | null; protocol: string | null } {
-  // emitter 统一写 <stem>.meta.json（stem 含 cpx- 前缀）；裸 sid 手动拷贝的
-  // 老文件兜底再试一次 cpx-<sid>.meta.json。
-  const candidates = [
-    path.join(PROXY_DIR, `${stem}.meta.json`),
-    path.join(PROXY_DIR, `cpx-${sid}.meta.json`),
-  ];
-  for (const c of candidates) {
-    try {
-      const xb0 = JSON.parse(fs.readFileSync(c, 'utf-8'));
-      const xb = readEnvelopeWithLegacy(xb0);
-      if (xb?.schema === 'cc-session-meta') {
-        return {
-          framework: typeof xb.data.framework === 'string' ? xb.data.framework : null,
-          protocol: typeof xb.data.protocol === 'string' ? xb.data.protocol : null,
-        };
-      }
-    } catch { /* next candidate */ }
-  }
-  return { framework: null, protocol: null };
-}
-
-function countSubagents(sid: string): number {
-  // subagents 目录按 sid（无 cpx- 前缀）挂载；.jsonl/.jsonl.7z/.jsonl.gz 同 stem 去重。
-  const stems = new Set<string>();
-  try {
-    for (const n of fs.readdirSync(path.join(PROXY_DIR, sid, 'subagents'))) {
-      const m = n.match(/^(.+)\.jsonl(\.7z|\.gz)?$/);
-      if (m) stems.add(m[1]);
-    }
-  } catch { /* no subagents */ }
-  return stems.size;
-}
-
-function scanCaptureEntries(): CaptureEntry[] {
-  const byStem = new Map<string, { file: string; size: number; mt: number; live: boolean }>();
-  let names: string[] = [];
-  try { names = fs.readdirSync(PROXY_DIR); } catch { return []; }
-  for (const name of names) {
-    const m = name.match(/^(.+)\.jsonl(\.7z|\.gz)?$/);
-    if (!m) continue;
-    const stem = m[1];
-    if (byStem.has(stem)) continue;
-    // 优先级与 resolveCapturePath 同款：明文（live）> .7z（新）> .gz（存量）
-    const plain = path.join(PROXY_DIR, `${stem}.jsonl`);
-    const z7 = path.join(PROXY_DIR, `${stem}.jsonl.7z`);
-    const gz = path.join(PROXY_DIR, `${stem}.jsonl.gz`);
-    const file = fs.existsSync(plain) ? plain : fs.existsSync(z7) ? z7 : gz;
-    try {
-      const st = fs.statSync(file);
-      if (st.size === 0) continue; // 占位空文件（无记录的 pinned 候选）
-      byStem.set(stem, { file, size: st.size, mt: st.mtimeMs, live: file === plain });
-    } catch { /* raced/deleted */ }
-  }
-  const out: CaptureEntry[] = [];
-  for (const [stem, v] of byStem) {
-    const sid = stem.replace(/^cpx-/, '');
-    const { framework, protocol } = readSessionMetaFor(stem, sid);
-    out.push({ sid, ...v, framework, protocol, subagents: countSubagents(sid) });
-  }
-  return out.sort((a, b) => b.mt - a.mt);
-}
-
-function fmtLocalTime(ms: number): string {
-  const d = new Date(ms);
-  const p = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
-}
-
-function runList(): void {
-  const entries = scanCaptureEntries();
+function runList(argv: string[] = []): void {
+  const project = projectFilterOf(argv);
+  const all = scanCaptureEntries();
+  const entries = project == null ? all : all.filter(e => e.cwd?.includes(project));
   console.log(`captures dir : ${PROXY_DIR}`);
+  if (project != null) console.log(`project      : 工作目录包含「${project}」的会话（${entries.length} / ${all.length}）`);
   if (entries.length === 0) {
-    console.log('no captures yet — 用 `cpx <agent-cmd>` 开始第一次捕获（例: cpx claude）');
+    console.log('no captures yet — 用 `cpx <agent-cmd>` 开始第一次抓取（例: cpx claude）');
     return;
   }
   const total = entries.reduce((s, e) => s + e.size, 0);
@@ -755,12 +703,72 @@ function runList(): void {
     const proto = (e.protocol ?? '-').padEnd(9);
     const state = e.live ? 'live' : 'rest';
     console.log(
-      `  ${fmtLocalTime(e.mt)}  ${(e.sid.length > 38 ? e.sid.slice(0, 37) + '…' : e.sid).padEnd(38)}  ${fmtSize(e.size).padStart(9)}   ${fw}  ${proto}  ${String(e.subagents).padStart(3)}  ${state.padEnd(5)}  ${path.basename(e.file)}`,
+      `  ${fmtLocalTime(e.mt)}  ${(e.sid.length > 38 ? e.sid.slice(0, 37) + '…' : e.sid).padEnd(38)}  ${fmtSize(e.size).padStart(9)}   ${fw}  ${proto}  ${String(e.subagents).padStart(3)}   ${state.padEnd(5)}  ${path.basename(e.file)}`,
     );
   }
   const liveCount = entries.filter(e => e.live).length;
-  if (liveCount > 0) console.log(`\n  live = 明文态（捕获进行中 / 未归档压缩）；rest = 7z at rest（存量 gz 同样可读）`);
-  console.log(`\n导入分析：insight Web UI「Import Session → JSONL」选择上述目录（或单选某个文件）；insight 在运行时捕获退出即自动导入`);
+  if (liveCount > 0) console.log(`\n  live = 明文态（抓取进行中 / 还没压缩）；rest = 已压缩成 7z`);
+  console.log(`\n导入分析：insight Web UI「Import Session → JSONL」选择上述目录（或单选某个文件）`);
+}
+
+// ── `cpx prune` — 清理抓取文件 ────────────────────────────────────────────
+// 规则见 capture-retention.ts。这里负责：把要删的会话列出来 → 确认 → 删除。
+// 没有终端可交互（比如在脚本里）时必须带 --yes，避免脚本误删。
+
+function liveCaptureSids(): Set<string> {
+  const sids = new Set<string>();
+  for (const c of liveCaptures(dedupePairs(findProxyProcs()))) {
+    if (c.sid) sids.add(c.sid);
+    for (const f of c.files) sids.add(f.sid);
+  }
+  return sids;
+}
+
+async function confirm(question: string): Promise<boolean> {
+  if (!process.stdin.isTTY) return false;
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  return new Promise(resolve => {
+    rl.question(`${question} [y/N] `, answer => { rl.close(); resolve(/^y(es)?$/i.test(answer.trim())); });
+  });
+}
+
+async function runPrune(argv: string[]): Promise<void> {
+  const parsed = parsePruneArgs(argv);
+  if ('error' in parsed) { console.error(parsed.error); console.error('用法: cpx prune [--days <天>] [--max-size <大小>] [--imported-only] [--dry-run] [--yes]'); process.exit(2); }
+  const all = withDiskUsage(scanCaptureEntries(), PROXY_DIR);
+  const picked = selectPrunable(all, parsed, Date.now(), captureDirBytes(PROXY_DIR), liveCaptureSids());
+  console.log(formatPruneList(picked, parsed));
+  if (picked.length === 0) return;
+  if (parsed.dryRun) { console.log('\n（--dry-run：只列出，没有删除。去掉 --dry-run 并确认后才会删。）'); return; }
+  if (!parsed.yes) {
+    const ok = await confirm('\n确定删除这些会话的抓取文件吗？删除后无法恢复');
+    if (!ok) { console.log('已取消，没有删除任何文件。'); return; }
+  }
+  let removed = 0;
+  let freed = 0;
+  for (const p of picked) {
+    try { removeEntry(p, PROXY_DIR); removed++; freed += p.bytes; } catch (e) { console.error(`删除失败 ${p.entry.sid}: ${e instanceof Error ? e.message : e}`); }
+  }
+  console.log(`\n已删除 ${removed} 个会话，腾出 ${fmtSize(freed)}。`);
+}
+
+/** 会话结束时的自动清理：设过上限（`cpx config max-size`）且目录超了才动，
+ *  只删超过 keep-days 的会话。每删一个都打印出来。 */
+function enforceCaptureLimit(): void {
+  const cfg = loadCpxConfig();
+  if (cfg.maxCaptureBytes == null) return;
+  const total = captureDirBytes(PROXY_DIR);
+  if (total <= cfg.maxCaptureBytes) return;
+  const policy = { olderThanDays: cfg.keepDays, maxBytes: cfg.maxCaptureBytes, importedOnly: false, olderThanDaysAsFloor: true };
+  const picked = selectPrunable(withDiskUsage(scanCaptureEntries(), PROXY_DIR), policy, Date.now(), total, liveCaptureSids());
+  if (picked.length === 0) {
+    log(`抓取目录占用 ${fmtSize(total)} 超过上限 ${fmtSize(cfg.maxCaptureBytes)}，但没有超过 ${cfg.keepDays} 天的可清理会话（cpx status 查看占用）`);
+    return;
+  }
+  log(`抓取目录占用 ${fmtSize(total)} 超过上限 ${fmtSize(cfg.maxCaptureBytes)}，自动清理 ${picked.length} 个会话：`);
+  for (const p of picked) {
+    try { removeEntry(p, PROXY_DIR); log(`  已删除 ${p.entry.sid}  ${fmtSize(p.bytes)}`); } catch { /* 单个失败不影响其余 */ }
+  }
 }
 
 async function main(): Promise<void> {
@@ -773,7 +781,7 @@ async function main(): Promise<void> {
   if (sub !== '__complete' && sub !== 'completion') ensureCompletionInstalled();
   if (sub === 'status') {
     const flags = process.argv.slice(3);
-    await runStatus({ kill: flags.includes('--kill'), all: flags.includes('--all') });
+    await runStatus({ kill: flags.includes('--kill'), all: flags.includes('--all'), ...parseWatch(flags) });
     return;
   }
   if (sub === 'config') {
@@ -786,7 +794,11 @@ async function main(): Promise<void> {
     return;
   }
   if (sub === 'list' || sub === 'ls') {
-    runList();
+    runList(process.argv.slice(3));
+    return;
+  }
+  if (sub === 'prune') {
+    await runPrune(process.argv.slice(3));
     return;
   }
   const { profile, agentCmd, agentArgs } = parseArgs(process.argv);
@@ -1116,18 +1128,7 @@ async function finalizeSession(
   // 定型为 .7z。同时给伴生 cc-session-meta 打 governed 标记（spec §4.4）：
   // 字节流已经 cpx 落盘入口 redactor 全量清洗（server.ts dispatchEmit），
   // lake 上传侧据此走直传快路径（免解压重洗重压）。
-  const markGoverned = (sidRaw: string): void => {
-    try {
-      const metaPath = sessionMetaPath(sidRaw);
-      if (!fs.existsSync(metaPath)) return;
-      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
-      const xb = readEnvelopeWithLegacy(meta);
-      if (xb?.schema === 'cc-session-meta' && xb.data.producer === 'cpx') {
-        xb.data.governed = true;
-        fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2) + '\n');
-      }
-    } catch { /* meta 缺失/畸形：不打标，上传走治理兜底路径 */ }
-  };
+  const markGoverned = (sidRaw: string): void => updateSessionMeta(sidRaw, { governed: true });
   for (const { file: p } of produced) {
     const sid0 = path.basename(p, '.jsonl').replace(/^cpx-/, '');
     const subDir = path.join(PROXY_DIR, sid0, 'subagents');
@@ -1165,6 +1166,8 @@ async function finalizeSession(
     if (!importLive) continue;
     log(`  importing: ${importPath}`);
     const result = await triggerIngest(captureSid, importPath);
+    // 导入成功的标记写进会话 meta：`cpx prune --imported-only` 据此只删已经进了 insight 的会话
+    if (result?.imported) updateSessionMeta(captureSid, { imported: true, importedAt: new Date().toISOString() });
     // Insight 0.2.x 详情页路由是 /run/solo:<taskId>(旧 /session/<taskId> 已 404);
     // cpx 与 context-insight 的路由契约,随 insight 版本演进同步维护。
     if (result) lastUrl = `${INSIGHT_BASE}/run/solo:${captureSid}`;
@@ -1174,6 +1177,7 @@ async function finalizeSession(
     log(`✅ imported → opening ${lastUrl}`);
     openBrowser(lastUrl);
   }
+  enforceCaptureLimit();
   // cpx's status reports the wrapped agent outcome, independently of capture
   // and import success. Callers using `set -e` must handle agent failures.
   process.exit(agentExitCode);

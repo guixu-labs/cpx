@@ -48,9 +48,15 @@ describe('cpx status recent captures', () => {
   it('lists all three at-rest forms: plain / .jsonl.gz / .jsonl.7z', () => {
     const r = runStatus();
     expect(r.status).toBe(0);
-    expect(r.stdout).toContain('recent captures');
-    expect(r.stdout).toContain('cpx-plain0000-0000-0000-0000-000000000000.jsonl');
-    expect(r.stdout).toContain('cpx-legacy0000-0000-0000-0000-000000000000.jsonl.gz');
-    expect(r.stdout).toContain('cpx-sevenz0000-0000-0000-0000-000000000000.jsonl.7z');
+    expect(r.stdout).toContain('最近的抓取     : 显示 3 个，共 3 个');
+    expect(r.stdout).toContain('plain0000-0000-0000-0000-000000000000');
+    expect(r.stdout).toContain('legacy0000-0000-0000-0000-000000000000');
+    expect(r.stdout).toContain('sevenz0000-0000-0000-0000-000000000000');
+    // 明文态标 live，压缩态不标
+    const plainLine = r.stdout.split('\n').find(l => l.includes('plain0000'))!;
+    expect(plainLine).toMatch(/\slive\s*$/);
+    expect(r.stdout.split('\n').find(l => l.includes('sevenz0000'))!).not.toContain(' live');
+    expect(r.stdout).toContain('disk usage');
+    // 「正在抓取」一段取决于运行测试的机器上有没有真实的 cpx 代理在跑，这里不断言
   });
 });

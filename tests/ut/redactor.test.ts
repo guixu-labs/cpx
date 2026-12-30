@@ -254,3 +254,32 @@ describe('结构层键名后缀规则：「服务名 + 凭据类型」的自定�
     expect(body.tool).toEqual({ key: 'plain-cache-key-value', token: 'plain-token-field-value' });
   });
 });
+
+describe('上游错误原因的脱敏', () => {
+  const rec = (): ProxyRecord => ({
+    sid: 's1', protocol: 'anthropic', receivedAt: 0, completedAt: 1, lastByteAt: 1, latencyMs: 1, ttftMs: null,
+    request: { path: '/v1/messages', model: 'm', body: {}, claudeAgentId: null },
+    response: { status: 401, model: null, stop_reason: null, content: [], usage: null, error: null },
+  });
+
+  it('错误原因里回显的密钥被打码', () => {
+    const r = rec();
+    r.response.error = { type: 'authentication_error', message: 'invalid key sk-live-abcdef0123456789abcdef0123456789', excerpt: null };
+    redactRecord(r);
+    expect(r.response.error?.message).not.toContain('sk-live-abcdef');
+    expect(r.response.error?.message).toContain('invalid key');
+  });
+
+  it('错误对象里键名是密钥的值被打码，没有错误时不动记录', () => {
+    const r = rec();
+    r.response.error = { type: null, message: null, excerpt: 'x' };
+    (r.response.error as unknown as Record<string, unknown>).api_key = 'plain-api-key-value-123456';
+    redactRecord(r);
+    expect((r.response.error as unknown as Record<string, unknown>).api_key).not.toBe('plain-api-key-value-123456');
+
+    const ok = rec();
+    delete ok.response.error;
+    expect(() => redactRecord(ok)).not.toThrow();
+    expect(ok.response).not.toHaveProperty('error');
+  });
+});

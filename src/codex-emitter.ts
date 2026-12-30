@@ -82,7 +82,7 @@
 
 import crypto from 'node:crypto';
 import type { ProxyRecord, AnthropicContentBlock, AnthropicUsage, OpenAIUsage } from './types';
-import { sessionFilePath, subagentFilePath, subagentMetaPath, appendClaudeLine, writeMeta, sessionMetaPath } from './writer';
+import { sessionFilePath, subagentFilePath, subagentMetaPath, appendClaudeLine, writeMeta, sessionMetaPath, agentCwd } from './writer';
 import { proxySourceMarker } from './claude-emitter';
 
 interface ResponseInputItem {
@@ -393,6 +393,7 @@ export function emit(rec: ProxyRecord): void {
           framework: 'codex',
           protocol: 'responses',
           sid,
+          cwd: agentCwd(),
         }),
       });
     }
@@ -479,6 +480,7 @@ export function emit(rec: ProxyRecord): void {
       reasoningTokens: usage?.reasoning_tokens,
       stopReason: rec.response.stop_reason ?? undefined,
       status: rec.response.status,
+      error: rec.response.error ?? undefined,
     }),
   });
   ctx.roundIndex += 1;
